@@ -1,6 +1,6 @@
 use crate::models::{
     ApiResponse, ClaimResult, LotteryActivityItem, LotteryHistoryItem, LotteryRoundDetail,
-    RefreshTokenData, UserMe, WelfareProfile,
+    RedeemResult, RefreshTokenData, UserMe, WelfareProfile,
 };
 use crate::storage::StateStore;
 use chrono::Utc;
@@ -304,6 +304,22 @@ impl SidruneClient {
         let path = format!("/lottery/rounds/{round_id}/claim");
         self.authed_request(store, account_id, Method::POST, &path, None)
             .await
+    }
+
+    pub async fn redeem_code(
+        &self,
+        store: &StateStore,
+        account_id: &str,
+        code: &str,
+    ) -> Result<RedeemResult, ApiError> {
+        self.authed_request(
+            store,
+            account_id,
+            Method::POST,
+            "/redeem",
+            Some(json!({ "code": code.trim() })),
+        )
+        .await
     }
 }
 

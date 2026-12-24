@@ -179,6 +179,19 @@ pub struct ClaimResult {
     pub code: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RedeemResult {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub value: f64,
+    pub new_balance: Option<f64>,
+    pub group_name: Option<String>,
+    pub validity_days: Option<i64>,
+    #[serde(default)]
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
@@ -234,6 +247,8 @@ pub struct AppSettings {
     pub auto_lottery_register: bool,
     #[serde(default = "default_true")]
     pub auto_lottery_claim: bool,
+    #[serde(default = "default_true")]
+    pub auto_lottery_redeem: bool,
     #[serde(default = "default_lottery_interval")]
     pub lottery_check_interval_minutes: u32,
     #[serde(default)]
@@ -273,6 +288,7 @@ impl Default for AppSettings {
             auto_checkin: true,
             auto_lottery_register: true,
             auto_lottery_claim: true,
+            auto_lottery_redeem: true,
             lottery_check_interval_minutes: 60,
             silent_start: false,
             close_to_tray: true,

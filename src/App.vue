@@ -287,6 +287,19 @@ async function handleManualClaim(roundId: number) {
   });
 }
 
+async function handleManualRedeem(code: string) {
+  const acc = currentAccount.value;
+  if (!acc || !code) return;
+  await runAction(`redeem-${code}`, async () => {
+    const res = await invoke<TaskActionResult>("manual_redeem_code", {
+      accountId: acc.id,
+      code,
+    });
+    await fetchState();
+    showToast(res.message, "success");
+  });
+}
+
 async function handleSaveSettings(patch: Partial<AppSettings>, silentToast = false) {
   if (!state.value) return;
   const next: AppSettings = { ...state.value.settings, ...patch };
@@ -1129,20 +1142,30 @@ onUnmounted(() => {
 
               <div
                 v-if="item.my_code"
-                class="mt-2.5 flex items-center justify-between rounded-lg bg-neutral-50 px-2.5 py-1.5"
+                class="mt-2.5 flex items-center justify-between gap-2 rounded-lg bg-neutral-50 px-2.5 py-1.5"
               >
                 <code class="selectable truncate font-mono text-[11px] font-medium text-neutral-800">
                   {{ item.my_code }}
                 </code>
-                <button
-                  type="button"
-                  @click="copyText(item.my_code)"
-                  class="ml-2 inline-flex shrink-0 items-center gap-1 rounded bg-white px-2 py-0.5 text-[10px] font-medium text-neutral-700 border border-neutral-200 hover:bg-neutral-100"
-                >
-                  <Check v-if="copiedCode === item.my_code" class="h-3 w-3" />
-                  <Copy v-else class="h-3 w-3" />
-                  {{ copiedCode === item.my_code ? "已复制" : "复制" }}
-                </button>
+                <div class="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    :disabled="Boolean(busyAction)"
+                    @click="handleManualRedeem(item.my_code)"
+                    class="rounded bg-neutral-900 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-neutral-800 disabled:opacity-50"
+                  >
+                    兑换
+                  </button>
+                  <button
+                    type="button"
+                    @click="copyText(item.my_code)"
+                    class="inline-flex items-center gap-1 rounded border border-neutral-200 bg-white px-2 py-0.5 text-[10px] font-medium text-neutral-700 hover:bg-neutral-100"
+                  >
+                    <Check v-if="copiedCode === item.my_code" class="h-3 w-3" />
+                    <Copy v-else class="h-3 w-3" />
+                    {{ copiedCode === item.my_code ? "已复制" : "复制" }}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1190,17 +1213,28 @@ onUnmounted(() => {
                 </div>
                 <div
                   v-if="h.my_code"
-                  class="flex items-center justify-between rounded-lg bg-neutral-50 px-2.5 py-1"
+                  class="flex items-center justify-between gap-2 rounded-lg bg-neutral-50 px-2.5 py-1"
                 >
                   <code class="selectable truncate font-mono text-[10px] text-neutral-700">{{ h.my_code }}</code>
-                  <button
-                    type="button"
-                    @click="copyText(h.my_code)"
-                    class="ml-2 shrink-0 rounded p-0.5 text-neutral-400 hover:bg-white hover:text-neutral-900"
-                  >
-                    <Check v-if="copiedCode === h.my_code" class="h-3 w-3 text-emerald-600" />
-                    <Copy v-else class="h-3 w-3" />
-                  </button>
+                  <div class="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      :disabled="Boolean(busyAction)"
+                      @click="handleManualRedeem(h.my_code)"
+                      class="rounded bg-neutral-900 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-neutral-800 disabled:opacity-50"
+                    >
+                      兑换
+                    </button>
+                    <button
+                      type="button"
+                      @click="copyText(h.my_code)"
+                      class="rounded p-0.5 text-neutral-400 hover:bg-white hover:text-neutral-900"
+                      title="复制兑换码"
+                    >
+                      <Check v-if="copiedCode === h.my_code" class="h-3 w-3 text-emerald-600" />
+                      <Copy v-else class="h-3 w-3" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1301,15 +1335,31 @@ onUnmounted(() => {
               />
             </div>
 
-            <div class="flex items-center justify-between gap-2 py-2.5">
-              <div>
-                <div class="text-xs font-medium text-neutral-900">中奖自动领奖</div>
-                <div class="text-[11px] text-neutral-400">关闭后中奖仅提醒，需手动领码</div>
+            <div class="py-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <div class="text-xs font-medium text-neutral-900">中奖自动领奖</div>
+                  <div class="text-[11px] text-neutral-400">关闭后中奖仅提醒，需手动领码</div>
+                </div>
+                <ToggleSwitch
+                  :model-value="state.settings.auto_lottery_claim"
+                  @update:model-value="(v) => handleSaveSettings({ auto_lottery_claim: v })"
+                />
               </div>
-              <ToggleSwitch
-                :model-value="state.settings.auto_lottery_claim"
-                @update:model-value="(v) => handleSaveSettings({ auto_lottery_claim: v })"
-              />
+
+              <div
+                v-if="state.settings.auto_lottery_claim"
+                class="mt-2.5 ml-1 flex items-center justify-between gap-2 border-l-2 border-neutral-200 pl-3"
+              >
+                <div>
+                  <div class="text-xs text-neutral-700">自动兑换到余额</div>
+                  <div class="text-[11px] text-neutral-400">领码后立即自动兑换入账</div>
+                </div>
+                <ToggleSwitch
+                  :model-value="state.settings.auto_lottery_redeem"
+                  @update:model-value="(v) => handleSaveSettings({ auto_lottery_redeem: v })"
+                />
+              </div>
             </div>
 
             <div class="flex items-center justify-between gap-2 py-2.5">

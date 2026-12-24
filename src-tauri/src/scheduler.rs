@@ -80,6 +80,7 @@ async fn run_startup_check(app: &AppHandle, core: &Arc<AppCore>) {
                     &acc.id,
                     settings.auto_lottery_register,
                     settings.auto_lottery_claim,
+                    settings.auto_lottery_redeem,
                     "启动检查",
                 )
                 .await;
@@ -121,6 +122,7 @@ async fn run_lottery_sweep(app: &AppHandle, core: &Arc<AppCore>, reason: &str) {
                 &acc.id,
                 settings.auto_lottery_register,
                 settings.auto_lottery_claim,
+                settings.auto_lottery_redeem,
                 reason,
             )
             .await;

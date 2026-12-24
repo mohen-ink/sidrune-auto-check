@@ -99,6 +99,7 @@ export interface AppSettings {
   auto_checkin: boolean;
   auto_lottery_register: boolean;
   auto_lottery_claim: boolean;
+  auto_lottery_redeem: boolean;
   lottery_check_interval_minutes: number;
   silent_start: boolean;
   close_to_tray: boolean;

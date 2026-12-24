@@ -202,6 +202,7 @@ async fn trigger_lottery_check(
             &account_id,
             settings.auto_lottery_register,
             settings.auto_lottery_claim,
+            settings.auto_lottery_redeem,
             "手动检查",
         )
         .await
@@ -227,6 +228,16 @@ async fn manual_claim_lottery(
     round_id: i64,
 ) -> Result<TaskActionResult, String> {
     core.0.manual_claim_round(&app, &account_id, round_id).await
+}
+
+#[tauri::command]
+async fn manual_redeem_code(
+    app: AppHandle,
+    core: State<'_, ManagedCore>,
+    account_id: String,
+    code: String,
+) -> Result<TaskActionResult, String> {
+    core.0.manual_redeem_code(&app, &account_id, &code).await
 }
 
 #[tauri::command]
@@ -402,6 +413,7 @@ pub fn run() {
             trigger_lottery_check,
             manual_register_lottery,
             manual_claim_lottery,
+            manual_redeem_code,
             update_settings,
             set_autostart,
             enable_recommended_startup,

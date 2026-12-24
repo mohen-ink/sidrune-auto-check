@@ -95,6 +95,7 @@ pub fn setup_tray(app: &AppHandle, core: Arc<AppCore>) -> Result<(), String> {
                                         &acc.id,
                                         state.settings.auto_lottery_register,
                                         state.settings.auto_lottery_claim,
+                                        state.settings.auto_lottery_redeem,
                                         "托盘手动",
                                     )
                                     .await;

@@ -1,5 +1,5 @@
 use crate::api::SidruneClient;
-use crate::models::{Account, AppStateDto, TaskActionResult};
+use crate::models::{Account, AppStateDto, RedeemResult, TaskActionResult};
 use crate::notifier::notify_if_enabled;
 use crate::proxy::resolve_github_proxy;
 use crate::storage::{beijing_now, beijing_timestamp, beijing_today, StateStore};
@@ -290,7 +290,7 @@ impl AppCore {
         app: &AppHandle,
         account_id: &str,
         respect_local_flag: bool,
-        reason: &str,
+        _reason: &str,
     ) -> Result<TaskActionResult, String> {
         let account = self
             .store
@@ -353,7 +353,7 @@ impl AppCore {
         if !profile.eligible {
             let msg = "当前账号暂不满足签到资格（需在本站有过 API 调用）".to_string();
             self.store
-                .add_log("warn", "checkin", Some(&account.username), format!("[{reason}] {msg}"))
+                .add_log("warn", "checkin", Some(&account.username), &msg)
                 .await;
             self.emit_state_updated(app);
             return Ok(TaskActionResult {
@@ -389,9 +389,9 @@ impl AppCore {
                         .await;
                 }
 
-                let msg = format!("每日签到成功！{reward_hint}");
+                let msg = format!("每日签到成功，{reward_hint}");
                 self.store
-                    .add_log("success", "checkin", Some(&account.username), format!("[{reason}] {msg}"))
+                    .add_log("success", "checkin", Some(&account.username), &msg)
                     .await;
                 notify_if_enabled(
                     app,
@@ -410,7 +410,7 @@ impl AppCore {
             Err(err) => {
                 let msg = format!("每日签到失败: {err}");
                 self.store
-                    .add_log("error", "checkin", Some(&account.username), format!("[{reason}] {msg}"))
+                    .add_log("error", "checkin", Some(&account.username), &msg)
                     .await;
                 if matches!(err, crate::api::ApiError::AuthExpired(_)) {
                     notify_if_enabled(
@@ -428,14 +428,16 @@ impl AppCore {
 
     /// Checks unscheduled lottery activities & history:
     /// 1) Auto-registers eligible `registering` rounds (when `allow_register` is true)
-    /// 2) Checks won rounds and auto-claims codes (when `allow_claim` is true) or notifies pending claim.
+    /// 2) Checks won rounds, auto-claims codes (when `allow_claim` is true), and optionally
+    ///    auto-redeems claimed codes into balance (when `allow_redeem` is true).
     pub async fn run_lottery_for_account(
         &self,
         app: &AppHandle,
         account_id: &str,
         allow_register: bool,
         allow_claim: bool,
-        reason: &str,
+        allow_redeem: bool,
+        _reason: &str,
     ) -> Result<TaskActionResult, String> {
         let account = self
             .store
@@ -457,8 +459,10 @@ impl AppCore {
 
         let mut registered_titles: Vec<String> = vec![];
         let mut claimed_items: Vec<(String, String)> = vec![];
+        let mut redeemed_items: Vec<(String, String)> = vec![];
         let mut pending_claim_titles: Vec<String> = vec![];
         let mut processed_claim_rounds: HashSet<i64> = HashSet::new();
+        let mut need_refresh_user = false;
 
         for item in &mut activities {
             let title = item.activity.title.clone();
@@ -486,7 +490,7 @@ impl AppCore {
                                 "success",
                                 "lottery",
                                 Some(&account.username),
-                                format!("[{reason}] 已自动报名抽奖：{title} (场次 #{})", round.id),
+                                format!("已自动报名抽奖：{title}"),
                             )
                             .await;
                     }
@@ -496,7 +500,7 @@ impl AppCore {
                                 "error",
                                 "lottery",
                                 Some(&account.username),
-                                format!("[{reason}] 报名抽奖「{title}」失败: {e}"),
+                                format!("报名抽奖「{title}」失败：{e}"),
                             )
                             .await;
                     }
@@ -525,18 +529,47 @@ impl AppCore {
                                 Ok(res) => {
                                     item.my_winner_status = "claimed".into();
                                     item.my_code = res.code.clone();
-                                    claimed_items.push((title.clone(), res.code.clone()));
-                                    self.store
-                                        .add_log(
-                                            "success",
-                                            "lottery",
-                                            Some(&account.username),
-                                            format!(
-                                                "[{reason}] 中奖自动领奖成功：{title}｜兑换码: {}",
-                                                res.code
-                                            ),
-                                        )
-                                        .await;
+                                    if allow_redeem && !res.code.trim().is_empty() {
+                                        match self.api.redeem_code(&self.store, account_id, &res.code).await {
+                                            Ok(redeemed) => {
+                                                need_refresh_user = true;
+                                                let desc = format_redeem_summary(&redeemed);
+                                                redeemed_items.push((title.clone(), desc.clone()));
+                                                self.store
+                                                    .add_log(
+                                                        "success",
+                                                        "lottery",
+                                                        Some(&account.username),
+                                                        format!("中奖并已自动兑换：{title}（{desc}）"),
+                                                    )
+                                                    .await;
+                                            }
+                                            Err(re) => {
+                                                claimed_items.push((title.clone(), res.code.clone()));
+                                                self.store
+                                                    .add_log(
+                                                        "warn",
+                                                        "lottery",
+                                                        Some(&account.username),
+                                                        format!(
+                                                            "中奖已领码：{title}（兑换码 {}），自动兑换失败：{re}",
+                                                            res.code
+                                                        ),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    } else {
+                                        claimed_items.push((title.clone(), res.code.clone()));
+                                        self.store
+                                            .add_log(
+                                                "success",
+                                                "lottery",
+                                                Some(&account.username),
+                                                format!("中奖已领码：{title}（兑换码 {}）", res.code),
+                                            )
+                                            .await;
+                                    }
                                 }
                                 Err(e) => {
                                     self.store
@@ -544,7 +577,7 @@ impl AppCore {
                                             "error",
                                             "lottery",
                                             Some(&account.username),
-                                            format!("[{reason}] 自动领奖「{title}」失败: {e}"),
+                                            format!("自动领奖「{title}」失败：{e}"),
                                         )
                                         .await;
                                 }
@@ -556,7 +589,7 @@ impl AppCore {
                                     "warn",
                                     "lottery",
                                     Some(&account.username),
-                                    format!("[{reason}] 检测到中奖「{title}」，已关闭自动领奖，请及时手动领取"),
+                                    format!("中奖待领取：{title}"),
                                 )
                                 .await;
                         }
@@ -578,18 +611,47 @@ impl AppCore {
                         Ok(res) => {
                             h.my_winner_status = "claimed".into();
                             h.my_code = res.code.clone();
-                            claimed_items.push((h.title.clone(), res.code.clone()));
-                            self.store
-                                .add_log(
-                                    "success",
-                                    "lottery",
-                                    Some(&account.username),
-                                    format!(
-                                        "[{reason}] 历史中奖自动领奖成功：{}｜兑换码: {}",
-                                        h.title, res.code
-                                    ),
-                                )
-                                .await;
+                            if allow_redeem && !res.code.trim().is_empty() {
+                                match self.api.redeem_code(&self.store, account_id, &res.code).await {
+                                    Ok(redeemed) => {
+                                        need_refresh_user = true;
+                                        let desc = format_redeem_summary(&redeemed);
+                                        redeemed_items.push((h.title.clone(), desc.clone()));
+                                        self.store
+                                            .add_log(
+                                                "success",
+                                                "lottery",
+                                                Some(&account.username),
+                                                format!("中奖并已自动兑换：{}（{desc}）", h.title),
+                                            )
+                                            .await;
+                                    }
+                                    Err(re) => {
+                                        claimed_items.push((h.title.clone(), res.code.clone()));
+                                        self.store
+                                            .add_log(
+                                                "warn",
+                                                "lottery",
+                                                Some(&account.username),
+                                                format!(
+                                                    "中奖已领码：{}（兑换码 {}），自动兑换失败：{re}",
+                                                    h.title, res.code
+                                                ),
+                                            )
+                                            .await;
+                                    }
+                                }
+                            } else {
+                                claimed_items.push((h.title.clone(), res.code.clone()));
+                                self.store
+                                    .add_log(
+                                        "success",
+                                        "lottery",
+                                        Some(&account.username),
+                                        format!("中奖已领码：{}（兑换码 {}）", h.title, res.code),
+                                    )
+                                    .await;
+                            }
                         }
                         Err(e) => {
                             self.store
@@ -597,7 +659,7 @@ impl AppCore {
                                     "error",
                                     "lottery",
                                     Some(&account.username),
-                                    format!("[{reason}] 领取历史中奖「{}」失败: {e}", h.title),
+                                    format!("领取中奖「{}」失败：{e}", h.title),
                                 )
                                 .await;
                         }
@@ -609,15 +671,19 @@ impl AppCore {
                             "warn",
                             "lottery",
                             Some(&account.username),
-                            format!(
-                                "[{reason}] 检测到未领取的历史中奖「{}」，已关闭自动领奖，请尽快手动领取",
-                                h.title
-                            ),
+                            format!("中奖待领取：{}", h.title),
                         )
                         .await;
                 }
             }
         }
+
+        // Refresh user balance if any code was redeemed
+        let refreshed_user = if need_refresh_user {
+            self.api.get_me(&self.store, account_id).await.ok()
+        } else {
+            None
+        };
 
         // Persist updated caches
         let _ = self
@@ -626,6 +692,9 @@ impl AppCore {
                 if let Some(a) = state.accounts.iter_mut().find(|a| a.id == account_id) {
                     a.cached_activities = activities.clone();
                     a.cached_history = history.clone();
+                    if let Some(me) = refreshed_user.clone() {
+                        a.cached_user = Some(me);
+                    }
                     a.last_synced_at = Some(beijing_timestamp());
                 }
             })
@@ -636,12 +705,25 @@ impl AppCore {
             notify_if_enabled(
                 app,
                 settings.desktop_notifications,
-                "Sidrune 抽奖自动报名成功",
+                "Sidrune 抽奖报名成功",
                 &format!(
-                    "账号 {} 已报名：{}",
+                    "{} 已报名：{}",
                     account.username,
                     registered_titles.join("、")
                 ),
+            );
+        }
+        if !redeemed_items.is_empty() {
+            let summary = redeemed_items
+                .iter()
+                .map(|(t, d)| format!("{t}（{d}）"))
+                .collect::<Vec<_>>()
+                .join("；");
+            notify_if_enabled(
+                app,
+                settings.desktop_notifications,
+                "Sidrune 抽奖中奖已入账",
+                &format!("{}：{summary}", account.username),
             );
         }
         if !claimed_items.is_empty() {
@@ -653,25 +735,27 @@ impl AppCore {
             notify_if_enabled(
                 app,
                 settings.desktop_notifications,
-                "🎉 Sidrune 抽奖中奖并已自动领码",
-                &format!("账号 {}：{summary}（注意兑换码有效期）", account.username),
+                "Sidrune 抽奖中奖已领码",
+                &format!("{}：{summary}", account.username),
             );
-        } else if !pending_claim_titles.is_empty() {
+        } else if redeemed_items.is_empty() && !pending_claim_titles.is_empty() {
             notify_if_enabled(
                 app,
                 settings.desktop_notifications,
-                "🎉 Sidrune 抽奖中奖待领取",
+                "Sidrune 抽奖中奖待领取",
                 &format!(
-                    "账号 {} 中奖：{}，请打开应用手动领奖",
+                    "{} 中奖：{}，请打开应用手动领奖",
                     account.username,
                     pending_claim_titles.join("、")
                 ),
             );
         }
 
-        let summary = if !registered_titles.is_empty() || !claimed_items.is_empty() {
+        let summary = if !redeemed_items.is_empty() {
+            format!("中奖并已自动兑换 {} 项", redeemed_items.len())
+        } else if !registered_titles.is_empty() || !claimed_items.is_empty() {
             format!(
-                "抽奖已更新：新报名 {} 个，领奖 {} 个",
+                "已报名 {} 个，领奖 {} 个",
                 registered_titles.len(),
                 claimed_items.len()
             )
@@ -732,26 +816,126 @@ impl AppCore {
             .get_account(account_id)
             .await
             .ok_or_else(|| "账号不存在".to_string())?;
+        let settings = self.store.read_state().await.settings;
         let res = self
             .api
             .claim_lottery_round(&self.store, account_id, round_id)
             .await
             .map_err(|e| e.to_string())?;
 
-        self.store
-            .add_log(
-                "success",
-                "lottery",
-                Some(&account.username),
-                format!("手动领取抽奖场次 #{round_id} 兑换码成功：{}", res.code),
-            )
-            .await;
+        if settings.auto_lottery_redeem && !res.code.trim().is_empty() {
+            match self.api.redeem_code(&self.store, account_id, &res.code).await {
+                Ok(redeemed) => {
+                    let desc = format_redeem_summary(&redeemed);
+                    self.store
+                        .add_log(
+                            "success",
+                            "lottery",
+                            Some(&account.username),
+                            format!("已领奖并兑换：{desc}"),
+                        )
+                        .await;
+                    let _ = self.sync_account_status(app, account_id).await;
+                    return Ok(TaskActionResult {
+                        ok: true,
+                        message: format!("领奖并兑换成功：{desc}"),
+                        detail: Some(serde_json::json!({ "code": res.code, "redeemed": true })),
+                    });
+                }
+                Err(e) => {
+                    self.store
+                        .add_log(
+                            "warn",
+                            "lottery",
+                            Some(&account.username),
+                            format!("已领码（{}），自动兑换失败：{e}", res.code),
+                        )
+                        .await;
+                }
+            }
+        } else {
+            self.store
+                .add_log(
+                    "success",
+                    "lottery",
+                    Some(&account.username),
+                    format!("已领取兑换码：{}", res.code),
+                )
+                .await;
+        }
         let _ = self.sync_account_status(app, account_id).await;
         Ok(TaskActionResult {
             ok: true,
             message: format!("领奖成功，兑换码：{}", res.code),
             detail: Some(serde_json::json!({ "code": res.code })),
         })
+    }
+
+    pub async fn manual_redeem_code(
+        &self,
+        app: &AppHandle,
+        account_id: &str,
+        code: &str,
+    ) -> Result<TaskActionResult, String> {
+        let account = self
+            .store
+            .get_account(account_id)
+            .await
+            .ok_or_else(|| "账号不存在".to_string())?;
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err("兑换码不能为空".into());
+        }
+        let redeemed = self
+            .api
+            .redeem_code(&self.store, account_id, trimmed)
+            .await
+            .map_err(|e| e.to_string())?;
+        let desc = format_redeem_summary(&redeemed);
+        self.store
+            .add_log(
+                "success",
+                "lottery",
+                Some(&account.username),
+                format!("兑换成功：{desc}"),
+            )
+            .await;
+        let _ = self.sync_account_status(app, account_id).await;
+        Ok(TaskActionResult {
+            ok: true,
+            message: format!("兑换成功：{desc}"),
+            detail: Some(serde_json::to_value(&redeemed).unwrap_or(Value::Null)),
+        })
+    }
+}
+
+fn format_redeem_summary(res: &RedeemResult) -> String {
+    match res.kind.as_str() {
+        "balance" => {
+            if let Some(nb) = res.new_balance {
+                format!("+${:.2}，当前余额 ${nb:.2}", res.value)
+            } else {
+                format!("+${:.2}", res.value)
+            }
+        }
+        "concurrency" => format!("并发 +{}", res.value as i64),
+        "subscription" => {
+            let group = res.group_name.as_deref().unwrap_or("套餐");
+            if let Some(days) = res.validity_days {
+                format!("{group} ({days} 天)")
+            } else {
+                group.to_string()
+            }
+        }
+        _ => {
+            if !res.message.trim().is_empty() {
+                res.message.clone()
+            } else if res.value > 0.0 {
+                format!("+${:.2}", res.value)
+            } else {
+                "已入账".to_string()
+            }
+        }
     }
 }
 
