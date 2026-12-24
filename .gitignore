@@ -1,0 +1,18 @@
+# Logs & OS
+.DS_Store
+Thumbs.db
+*.log
+
+# Node
+node_modules/
+dist/
+dist-ssr/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Secrets / Local test data
+*.har
+.env
+.env.*

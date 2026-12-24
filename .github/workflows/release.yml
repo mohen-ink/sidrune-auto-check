@@ -1,0 +1,293 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    name: Validate Tag & Extract Changelog
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag and synced versions
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$TAG' does not match required vx.y.z format."
+            exit 1
+          fi
+          BARE="${TAG#v}"
+
+          python3 - "$BARE" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          expected = sys.argv[1]
+          pkg_ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          tauri_ver = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          cargo_text = Path("src-tauri/Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_text)
+          cargo_ver = m.group(1) if m else ""
+
+          mismatches = []
+          for name, val in [("package.json", pkg_ver), ("src-tauri/tauri.conf.json", tauri_ver), ("src-tauri/Cargo.toml", cargo_ver)]:
+              if val != expected:
+                  mismatches.append(f"{name}={val}")
+
+          if mismatches:
+              print(f"::error::Version mismatch against tag v{expected}: " + ", ".join(mismatches), file=sys.stderr)
+              sys.exit(1)
+          print(f"All version files match v{expected}.")
+          PY
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$BARE" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: python3 {0}
+        run: |
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["TAG"].strip()
+          bare = tag.lstrip("v")
+          changelog_path = Path("CHANGELOG.md")
+          if not changelog_path.is_file():
+              print("::error::CHANGELOG.md not found.", file=sys.stderr)
+              sys.exit(1)
+
+          lines = changelog_path.read_text(encoding="utf-8").splitlines()
+          header_re = re.compile(
+              rf"^##\s+\[?v?{re.escape(bare)}\]?(?:\s*[-—–]\s*.*)?\s*$"
+          )
+
+          collecting = False
+          section: list[str] = []
+          for line in lines:
+              if not collecting:
+                  if header_re.match(line.strip()):
+                      collecting = True
+              else:
+                  if re.match(r"^##\s+", line):
+                      break
+                  section.append(line)
+
+          notes = "\n".join(section).strip()
+          if not collecting or not notes:
+              print(
+                  f"::error::No changelog entry found for {tag} in CHANGELOG.md.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(f"Extracted {len(notes)} chars of release notes for {tag}.")
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release_notes.md
+          retention-days: 1
+
+  build:
+    name: Build (${{ matrix.platform_key }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform_key: darwin-aarch64
+            bundles: app,dmg
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform_key: windows-x86_64
+            bundles: nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri bundles & updater artifacts
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Collect release artifacts (macOS)
+        if: matrix.platform_key == 'darwin-aarch64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p upload-assets
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          cp "$BUNDLE_DIR"/dmg/*.dmg upload-assets/
+          cp "$BUNDLE_DIR"/macos/*.app.tar.gz upload-assets/
+          cp "$BUNDLE_DIR"/macos/*.app.tar.gz.sig upload-assets/
+          ls -lh upload-assets
+
+      - name: Collect release artifacts (Windows)
+        if: matrix.platform_key == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path upload-assets | Out-Null
+          $bundleDir = "src-tauri/target/${{ matrix.target }}/release/bundle/nsis"
+          Get-ChildItem "$bundleDir" -Include "*-setup.exe","*-setup.exe.sig" -Recurse | Copy-Item -Destination upload-assets/
+          Get-ChildItem upload-assets
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.platform_key }}
+          path: upload-assets/*
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_NAME: "SidruneAutoSign"
+      TAG: ${{ needs.validate.outputs.tag }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: assets-darwin-aarch64
+          path: dist
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: assets-windows-x86_64
+          path: dist
+
+      - name: Generate latest.json & SHA256SUMS
+        shell: python3 {0}
+        run: |
+          import datetime
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          from urllib.parse import quote
+
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          dist = Path("dist")
+          notes = Path("release_notes.md").read_text(encoding="utf-8").strip()
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          def find_single(pattern: str) -> Path:
+              matches = sorted(dist.glob(pattern))
+              if not matches:
+                  print(f"::error::Expected artifact matching '{pattern}' not found in dist/", file=sys.stderr)
+                  sys.exit(1)
+              return matches[0]
+
+          mac_tar = find_single("*.app.tar.gz")
+          mac_sig = find_single("*.app.tar.gz.sig")
+          win_exe = find_single("*-setup.exe")
+          win_sig = find_single("*-setup.exe.sig")
+
+          def dl_url(filename: str) -> str:
+              return f"https://github.com/{repo}/releases/download/{tag}/{quote(filename)}"
+
+          latest = {
+              "version": version,
+              "notes": notes,
+              "pub_date": pub_date,
+              "platforms": {
+                  "darwin-aarch64": {
+                      "signature": mac_sig.read_text(encoding="utf-8").strip(),
+                      "url": dl_url(mac_tar.name),
+                  },
+                  "windows-x86_64": {
+                      "signature": win_sig.read_text(encoding="utf-8").strip(),
+                      "url": dl_url(win_exe.name),
+                  },
+              },
+          }
+
+          (dist / "latest.json").write_text(
+              json.dumps(latest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          checksum_lines = []
+          for p in sorted(dist.iterdir()):
+              if p.is_file() and p.name != "SHA256SUMS":
+                  h = hashlib.sha256(p.read_bytes()).hexdigest()
+                  checksum_lines.append(f"{h}  {p.name}")
+          (dist / "SHA256SUMS").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+          print("Generated latest.json and SHA256SUMS:")
+          for line in checksum_lines:
+              print(" ", line)
+
+      - name: Publish GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "${PROJECT_NAME} ${TAG}" \
+              --notes-file release_notes.md
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --verify-tag \
+              --title "${PROJECT_NAME} ${TAG}" \
+              --notes-file release_notes.md
+          fi

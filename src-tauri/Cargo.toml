@@ -1,0 +1,30 @@
+[package]
+name = "sidrune-auto-sign"
+version = "0.1.0"
+description = "Sidrune AI automatic daily check-in and lottery assistant"
+authors = ["mohen-ink"]
+edition = "2021"
+
+[lib]
+name = "sidrune_auto_sign_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+thiserror = "2"
