@@ -1,6 +1,6 @@
 use crate::models::{
     ApiResponse, ClaimResult, LotteryActivityItem, LotteryHistoryItem, LotteryRoundDetail,
-    RedeemResult, RefreshTokenData, UserMe, WelfareProfile,
+    RedeemResult, RefreshTokenData, UserMe, WelfareProfile, WelfareRecordsPage,
 };
 use crate::storage::StateStore;
 use chrono::Utc;
@@ -240,6 +240,30 @@ impl SidruneClient {
 
     pub async fn checkin(&self, store: &StateStore, account_id: &str) -> Result<Value, ApiError> {
         self.authed_request(store, account_id, Method::POST, "/welfare/checkin", None)
+            .await
+    }
+
+    pub async fn list_welfare_records(
+        &self,
+        store: &StateStore,
+        account_id: &str,
+        page: i64,
+        page_size: i64,
+        types: &str,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+    ) -> Result<WelfareRecordsPage, ApiError> {
+        let mut path = format!("/welfare/records?page={page}&page_size={page_size}");
+        if !types.is_empty() {
+            path.push_str(&format!("&type={types}"));
+        }
+        if let Some(sd) = start_date {
+            path.push_str(&format!("&start_date={sd}"));
+        }
+        if let Some(ed) = end_date {
+            path.push_str(&format!("&end_date={ed}"));
+        }
+        self.authed_request(store, account_id, Method::GET, &path, None)
             .await
     }
 

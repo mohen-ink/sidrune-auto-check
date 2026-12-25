@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Generic wrapper returned by Sidrune AI REST API.
 #[derive(Debug, Clone, Deserialize)]
@@ -192,6 +193,43 @@ pub struct RedeemResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct WelfareRecordItem {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub amount: f64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub meta: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct WelfareRecordsPagination {
+    #[serde(default, alias = "Pages", alias = "pages")]
+    pub pages: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct WelfareRecordsPage {
+    #[serde(default)]
+    pub items: Vec<WelfareRecordItem>,
+    #[serde(default)]
+    pub pagination: Option<WelfareRecordsPagination>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct DailyCheckinRecord {
+    pub date: String,
+    #[serde(default)]
+    pub reward_amount: f64,
+    #[serde(default)]
+    pub milestone_bonus: f64,
+    #[serde(default)]
+    pub streak_day: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
@@ -217,6 +255,10 @@ pub struct Account {
     #[serde(default)]
     pub cached_history: Vec<LotteryHistoryItem>,
     #[serde(default)]
+    pub cached_checkin_records: BTreeMap<String, DailyCheckinRecord>,
+    #[serde(default)]
+    pub synced_checkin_months: Vec<String>,
+    #[serde(default)]
     pub last_checkin_summary: Option<String>,
 }
 
@@ -237,12 +279,16 @@ pub struct AccountView {
     pub cached_profile: Option<WelfareProfile>,
     pub cached_activities: Vec<LotteryActivityItem>,
     pub cached_history: Vec<LotteryHistoryItem>,
+    pub cached_checkin_records: BTreeMap<String, DailyCheckinRecord>,
+    pub synced_checkin_months: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_true")]
     pub auto_checkin: bool,
+    #[serde(default = "default_checkin_interval")]
+    pub checkin_check_interval_minutes: u32,
     #[serde(default = "default_true")]
     pub auto_lottery_register: bool,
     #[serde(default = "default_true")]
@@ -278,6 +324,10 @@ fn default_lottery_interval() -> u32 {
     60
 }
 
+fn default_checkin_interval() -> u32 {
+    60
+}
+
 fn default_proxy_mode() -> String {
     "auto".to_string()
 }
@@ -286,6 +336,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             auto_checkin: true,
+            checkin_check_interval_minutes: 60,
             auto_lottery_register: true,
             auto_lottery_claim: true,
             auto_lottery_redeem: true,

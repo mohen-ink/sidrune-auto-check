@@ -75,6 +75,13 @@ export interface LotteryHistoryItem {
   has_active_round: boolean;
 }
 
+export interface DailyCheckinRecord {
+  date: string;
+  reward_amount: number;
+  milestone_bonus: number;
+  streak_day: number | null;
+}
+
 export interface AccountView {
   id: string;
   user_id: number;
@@ -91,12 +98,15 @@ export interface AccountView {
   cached_profile: WelfareProfile | null;
   cached_activities: LotteryActivityItem[];
   cached_history: LotteryHistoryItem[];
+  cached_checkin_records: Record<string, DailyCheckinRecord>;
+  synced_checkin_months: string[];
 }
 
 export type ProxyMode = "auto" | "off" | "custom";
 
 export interface AppSettings {
   auto_checkin: boolean;
+  checkin_check_interval_minutes: number;
   auto_lottery_register: boolean;
   auto_lottery_claim: boolean;
   auto_lottery_redeem: boolean;

@@ -5,6 +5,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Minus,
@@ -19,6 +21,7 @@ import type {
   AccountView,
   AppSettings,
   AppStateDto,
+  DailyCheckinRecord,
   LotteryActivityItem,
   LotteryHistoryItem,
   ProxyMode,
@@ -28,7 +31,7 @@ import type {
   UpdateProgressState,
 } from "./types";
 
-type TabId = "overview" | "lottery" | "logs" | "settings";
+type TabId = "overview" | "checkin" | "lottery" | "logs" | "settings";
 
 const appWindow = getCurrentWindow();
 
@@ -53,6 +56,14 @@ const importTokenInput = ref("");
 // Log filter & copy state
 const logFilter = ref<string>("all");
 const copiedCode = ref<string | null>(null);
+
+// Check-in calendar state (Beijing YYYY-MM)
+const initNow = new Date();
+const calendarYear = ref<number>(initNow.getFullYear());
+const calendarMonth = ref<number>(initNow.getMonth() + 1);
+const calendarLoading = ref<boolean>(false);
+const selectedCalendarDate = ref<string | null>(null);
+let calendarInitialized = false;
 
 // Bottom-centered floating toast
 const toast = ref<{ type: "success" | "error" | "info"; text: string } | null>(null);
@@ -80,6 +91,15 @@ async function fetchState() {
     } else {
       selectedAccountId.value = "";
     }
+    if (!calendarInitialized && res.beijing_today) {
+      calendarInitialized = true;
+      const [y, m] = res.beijing_today.split("-").map(Number);
+      if (y && m) {
+        calendarYear.value = y;
+        calendarMonth.value = m;
+      }
+      selectedCalendarDate.value = res.beijing_today;
+    }
     if (res.just_updated_banner) {
       showToast(res.just_updated_banner, "success");
       await invoke("consume_just_updated_banner");
@@ -103,6 +123,14 @@ watch(activeTab, (tab) => {
     if (state.value) {
       customProxyDraft.value = state.value.settings.github_custom_proxy;
     }
+  } else if (tab === "checkin") {
+    loadCheckinMonth(false);
+  }
+});
+
+watch(selectedAccountId, () => {
+  if (activeTab.value === "checkin") {
+    loadCheckinMonth(false);
   }
 });
 
@@ -113,6 +141,134 @@ const currentAccount = computed<AccountView | null>(() => {
     state.value.accounts[0]
   );
 });
+
+const calendarMonthKey = computed(
+  () => `${calendarYear.value}-${String(calendarMonth.value).padStart(2, "0")}`
+);
+
+const isCurrentBeijingMonth = computed(() => {
+  const today = state.value?.beijing_today;
+  if (!today) return true;
+  return today.slice(0, 7) === calendarMonthKey.value;
+});
+
+interface CalendarCell {
+  date: string | null;
+  day: number | null;
+  isToday: boolean;
+  isFuture: boolean;
+  record: DailyCheckinRecord | null;
+}
+
+const calendarCells = computed<CalendarCell[]>(() => {
+  const y = calendarYear.value;
+  const m = calendarMonth.value;
+  const firstDay = new Date(y, m - 1, 1);
+  // Monday-first offset: Mon=0 .. Sun=6
+  const startOffset = (firstDay.getDay() + 6) % 7;
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const records = currentAccount.value?.cached_checkin_records ?? {};
+  const today = state.value?.beijing_today ?? "";
+
+  const cells: CalendarCell[] = [];
+  for (let i = 0; i < startOffset; i++) {
+    cells.push({ date: null, day: null, isToday: false, isFuture: false, record: null });
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    const dateStr = `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    cells.push({
+      date: dateStr,
+      day: d,
+      isToday: dateStr === today,
+      isFuture: today !== "" && dateStr > today,
+      record: records[dateStr] ?? null,
+    });
+  }
+  return cells;
+});
+
+const calendarMonthStats = computed(() => {
+  const records = currentAccount.value?.cached_checkin_records ?? {};
+  const prefix = calendarMonthKey.value;
+  let days = 0;
+  let total = 0;
+  for (const [date, rec] of Object.entries(records)) {
+    if (date.startsWith(prefix)) {
+      days++;
+      total += rec.reward_amount + rec.milestone_bonus;
+    }
+  }
+  return { days, total };
+});
+
+const selectedCalendarRecord = computed<DailyCheckinRecord | null>(() => {
+  const records = currentAccount.value?.cached_checkin_records ?? {};
+  const prefix = calendarMonthKey.value;
+  if (selectedCalendarDate.value && selectedCalendarDate.value.startsWith(prefix)) {
+    const found = records[selectedCalendarDate.value];
+    if (found) return found;
+  }
+  const monthDates = Object.keys(records)
+    .filter((d) => d.startsWith(prefix))
+    .sort();
+  if (monthDates.length === 0) return null;
+  return records[monthDates[monthDates.length - 1]] ?? null;
+});
+
+async function loadCheckinMonth(force = false) {
+  const acc = currentAccount.value;
+  if (!acc || acc.token_invalid) return;
+  if (!force) {
+    const today = state.value?.beijing_today ?? "";
+    const monthKey = calendarMonthKey.value;
+    const synced = acc.synced_checkin_months.includes(monthKey);
+    const isPast = today !== "" && monthKey < today.slice(0, 7);
+    const todayOk = !acc.checked_in_today_local || Boolean(acc.cached_checkin_records[today]);
+    if (synced && (isPast || todayOk)) return;
+  }
+  calendarLoading.value = true;
+  try {
+    const res = await invoke<TaskActionResult>("sync_checkin_month", {
+      accountId: acc.id,
+      year: calendarYear.value,
+      month: calendarMonth.value,
+      force,
+    });
+    await fetchState();
+    if (force) showToast(res.message, "success");
+  } catch (e) {
+    if (force) showToast(String(e), "error");
+  } finally {
+    calendarLoading.value = false;
+  }
+}
+
+function shiftCalendarMonth(delta: number) {
+  let y = calendarYear.value;
+  let m = calendarMonth.value + delta;
+  if (m < 1) {
+    y -= 1;
+    m = 12;
+  } else if (m > 12) {
+    y += 1;
+    m = 1;
+  }
+  const today = state.value?.beijing_today;
+  if (delta > 0 && today) {
+    const targetKey = `${y}-${String(m).padStart(2, "0")}`;
+    if (targetKey > today.slice(0, 7)) return;
+  }
+  calendarYear.value = y;
+  calendarMonth.value = m;
+  selectedCalendarDate.value = null;
+  loadCheckinMonth(false);
+}
+
+function formatRecordDayLabel(dateStr: string): string {
+  const parts = dateStr.split("-");
+  if (parts.length !== 3) return dateStr;
+  return `${Number(parts[1])} 月 ${Number(parts[2])} 日`;
+}
 
 const showStartupOnboarding = computed(() => {
   if (!state.value) return false;
@@ -170,6 +326,17 @@ const isCheckedInToday = computed(() => {
   const acc = currentAccount.value;
   if (!acc) return false;
   return acc.checked_in_today_local || Boolean(acc.cached_profile?.checked_in_today);
+});
+
+const todayCheckinRewardText = computed(() => {
+  const acc = currentAccount.value;
+  const today = state.value?.beijing_today;
+  if (!acc || !today) return null;
+  const rec = acc.cached_checkin_records[today];
+  if (!rec) return null;
+  const total = rec.reward_amount + rec.milestone_bonus;
+  if (total <= 0) return null;
+  return `+$${total.toFixed(2)}`;
 });
 
 const hasUpdateAvailable = computed(() => updateState.value?.status === "available");
@@ -610,7 +777,7 @@ onUnmounted(() => {
 
     <!-- Minimal Monochrome Tab Bar -->
     <div class="shrink-0 border-b border-neutral-200/70 bg-white px-3.5 py-2">
-      <div class="grid grid-cols-4 gap-1 rounded-lg bg-neutral-100 p-0.5">
+      <div class="grid grid-cols-5 gap-1 rounded-lg bg-neutral-100 p-0.5">
         <button
           type="button"
           @click="activeTab = 'overview'"
@@ -622,6 +789,19 @@ onUnmounted(() => {
           ]"
         >
           总览
+        </button>
+
+        <button
+          type="button"
+          @click="activeTab = 'checkin'"
+          :class="[
+            'rounded-md py-1.5 text-xs font-medium transition',
+            activeTab === 'checkin'
+              ? 'bg-white text-neutral-900 shadow-2xs'
+              : 'text-neutral-500 hover:text-neutral-800',
+          ]"
+        >
+          签到
         </button>
 
         <button
@@ -908,7 +1088,10 @@ onUnmounted(() => {
           <!-- 2x2 Minimal Typography KPI Grid (No decorative rainbow icons) -->
           <div class="grid grid-cols-2 gap-2.5">
             <!-- Today Check-in -->
-            <div class="flex flex-col justify-between rounded-xl border border-neutral-200/80 bg-white p-3.5">
+            <div
+              @click="activeTab = 'checkin'"
+              class="cursor-pointer rounded-xl border border-neutral-200/80 bg-white p-3.5 transition hover:border-neutral-300"
+            >
               <div class="text-[11px] text-neutral-400">今日签到</div>
               <div class="mt-2 flex items-center gap-1.5">
                 <span
@@ -917,27 +1100,36 @@ onUnmounted(() => {
                     isCheckedInToday ? 'bg-emerald-500' : 'bg-neutral-300',
                   ]"
                 />
-                <span class="text-lg font-semibold tracking-tight text-neutral-900">
+                <span class="text-lg font-semibold leading-tight tracking-tight text-neutral-900">
                   {{ isCheckedInToday ? "已签到" : "未签到" }}
                 </span>
               </div>
               <div v-if="!isCheckedInToday" class="mt-1 text-[11px] text-neutral-400">
                 等待自动签到
               </div>
+              <div
+                v-else-if="todayCheckinRewardText"
+                class="mt-1 font-mono text-[11px] text-neutral-400"
+              >
+                {{ todayCheckinRewardText }}
+              </div>
             </div>
 
-            <!-- Streak -->
-            <div class="flex flex-col justify-between rounded-xl border border-neutral-200/80 bg-white p-3.5">
+            <!-- Streak (Clickable -> Check-in Calendar) -->
+            <div
+              @click="activeTab = 'checkin'"
+              class="cursor-pointer rounded-xl border border-neutral-200/80 bg-white p-3.5 transition hover:border-neutral-300"
+            >
               <div class="text-[11px] text-neutral-400">连续签到</div>
               <div class="mt-2 flex items-baseline gap-1">
-                <span class="text-lg font-semibold tracking-tight text-neutral-900">
+                <span class="text-lg font-semibold leading-tight tracking-tight text-neutral-900">
                   {{ currentAccount.cached_profile?.current_streak ?? 0 }}
                 </span>
                 <span class="text-[11px] text-neutral-400">
                   / {{ currentAccount.cached_profile?.cycle_days ?? 30 }} 天
                 </span>
               </div>
-              <div class="mt-2 h-1 w-full overflow-hidden rounded-full bg-neutral-100">
+              <div class="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-neutral-100">
                 <div
                   class="h-full rounded-full bg-neutral-900 transition-all duration-300"
                   :style="{ width: `${streakProgress}%` }"
@@ -1042,7 +1234,145 @@ onUnmounted(() => {
         </template>
       </section>
 
-      <!-- ================= TAB 2: LOTTERY ================= -->
+      <!-- ================= TAB 2: CHECK-IN CALENDAR ================= -->
+      <section v-if="activeTab === 'checkin'" class="space-y-3">
+        <div
+          v-if="!currentAccount"
+          class="rounded-xl border border-neutral-200/80 bg-white p-6 text-center text-xs text-neutral-400"
+        >
+          请先登录账号
+        </div>
+
+        <template v-else>
+          <!-- Month Switcher & Summary -->
+          <div class="flex items-center justify-between rounded-xl border border-neutral-200/80 bg-white px-3 py-2.5">
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                @click="shiftCalendarMonth(-1)"
+                class="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900"
+              >
+                <ChevronLeft class="h-4 w-4" />
+              </button>
+              <span class="min-w-[92px] text-center text-xs font-semibold text-neutral-900">
+                {{ calendarYear }} 年 {{ calendarMonth }} 月
+              </span>
+              <button
+                type="button"
+                :disabled="isCurrentBeijingMonth"
+                @click="shiftCalendarMonth(1)"
+                class="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-30 disabled:hover:bg-transparent"
+              >
+                <ChevronRight class="h-4 w-4" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              :disabled="calendarLoading"
+              @click="loadCheckinMonth(true)"
+              class="inline-flex items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2.5 py-1 text-[11px] font-medium text-neutral-600 transition hover:bg-neutral-50 hover:text-neutral-900 disabled:opacity-50"
+            >
+              <RefreshCw :class="['h-3 w-3', calendarLoading ? 'animate-spin' : '']" />
+              刷新
+            </button>
+          </div>
+
+          <!-- Monthly Stats -->
+          <div class="grid grid-cols-2 gap-2.5">
+            <div class="rounded-xl border border-neutral-200/80 bg-white px-3.5 py-2.5">
+              <div class="text-[11px] text-neutral-400">本月已签</div>
+              <div class="mt-1 text-base font-semibold tracking-tight text-neutral-900">
+                {{ calendarMonthStats.days }} 天
+              </div>
+            </div>
+            <div class="rounded-xl border border-neutral-200/80 bg-white px-3.5 py-2.5">
+              <div class="text-[11px] text-neutral-400">本月获得</div>
+              <div class="mt-1 font-mono text-base font-semibold tracking-tight text-neutral-900">
+                +${{ calendarMonthStats.total.toFixed(2) }}
+              </div>
+            </div>
+          </div>
+
+          <!-- Calendar Grid -->
+          <div class="rounded-xl border border-neutral-200/80 bg-white p-3">
+            <div class="mb-2 grid grid-cols-7 text-center text-[10px] font-medium text-neutral-400">
+              <span v-for="w in ['一', '二', '三', '四', '五', '六', '日']" :key="w">{{ w }}</span>
+            </div>
+
+            <div class="grid grid-cols-7 gap-1">
+              <template v-for="(cell, idx) in calendarCells" :key="idx">
+                <div v-if="!cell.date" class="h-12" />
+                <button
+                  v-else
+                  type="button"
+                  @click="cell.record && (selectedCalendarDate = cell.date)"
+                  :class="[
+                    'relative flex h-12 flex-col items-center justify-center rounded-lg px-0.5 transition',
+                    cell.isToday && cell.record
+                      ? 'bg-neutral-900 text-white'
+                      : cell.record
+                        ? 'bg-neutral-100/90 text-neutral-900 hover:bg-neutral-200/70'
+                        : cell.isToday
+                          ? 'border border-neutral-900 text-neutral-900'
+                          : cell.isFuture
+                            ? 'text-neutral-300'
+                            : 'text-neutral-400',
+                    selectedCalendarDate === cell.date && cell.record && !cell.isToday
+                      ? 'ring-1 ring-neutral-900'
+                      : '',
+                    cell.record ? 'cursor-pointer' : 'cursor-default',
+                  ]"
+                >
+                  <span class="text-[11px] font-medium leading-none">{{ cell.day }}</span>
+                  <span
+                    v-if="cell.record"
+                    :class="[
+                      'mt-1 font-mono text-[9px] font-medium leading-none',
+                      cell.isToday ? 'text-neutral-200' : 'text-neutral-600',
+                    ]"
+                  >
+                    +{{ (cell.record.reward_amount + cell.record.milestone_bonus).toFixed(2) }}
+                  </span>
+                  <span
+                    v-if="cell.record && cell.record.milestone_bonus > 0"
+                    :class="[
+                      'absolute right-1 top-1 h-1 w-1 rounded-full',
+                      cell.isToday ? 'bg-emerald-400' : 'bg-neutral-900',
+                    ]"
+                  />
+                </button>
+              </template>
+            </div>
+          </div>
+
+          <!-- Selected Day Detail -->
+          <div
+            v-if="selectedCalendarRecord"
+            class="flex items-center justify-between rounded-xl border border-neutral-200/80 bg-white px-3.5 py-2.5 text-xs"
+          >
+            <div class="flex items-center gap-2 text-neutral-700">
+              <span class="font-medium text-neutral-900">
+                {{ formatRecordDayLabel(selectedCalendarRecord.date) }}
+              </span>
+              <span v-if="selectedCalendarRecord.streak_day" class="text-[11px] text-neutral-400">
+                连续第 {{ selectedCalendarRecord.streak_day }} 天
+              </span>
+            </div>
+            <div class="font-mono text-xs font-medium text-neutral-900">
+              +${{ selectedCalendarRecord.reward_amount.toFixed(2) }}
+              <span
+                v-if="selectedCalendarRecord.milestone_bonus > 0"
+                class="ml-1 text-[11px] text-emerald-700"
+              >
+                + 礼包 ${{ selectedCalendarRecord.milestone_bonus.toFixed(2) }}
+              </span>
+            </div>
+          </div>
+        </template>
+      </section>
+
+      <!-- ================= TAB 3: LOTTERY ================= -->
       <section v-if="activeTab === 'lottery'" class="space-y-3">
         <div class="flex items-center justify-between">
           <div class="text-xs font-medium text-neutral-500">
@@ -1313,15 +1643,40 @@ onUnmounted(() => {
         <!-- 1. Automation -->
         <div class="rounded-xl border border-neutral-200/80 bg-white px-3.5 py-1">
           <div class="divide-y divide-neutral-100">
-            <div class="flex items-center justify-between gap-2 py-2.5">
-              <div>
-                <div class="text-xs font-medium text-neutral-900">每日自动签到</div>
-                <div class="text-[11px] text-neutral-400">每天自动完成签到</div>
+            <div class="py-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <div class="text-xs font-medium text-neutral-900">每日自动签到</div>
+                  <div class="text-[11px] text-neutral-400">每天自动完成签到</div>
+                </div>
+                <ToggleSwitch
+                  :model-value="state.settings.auto_checkin"
+                  @update:model-value="(v) => handleSaveSettings({ auto_checkin: v })"
+                />
               </div>
-              <ToggleSwitch
-                :model-value="state.settings.auto_checkin"
-                @update:model-value="(v) => handleSaveSettings({ auto_checkin: v })"
-              />
+
+              <div
+                v-if="state.settings.auto_checkin"
+                class="mt-2.5 ml-1 flex items-center justify-between gap-2 border-l-2 border-neutral-200 pl-3"
+              >
+                <div class="text-xs text-neutral-700">签到检查间隔</div>
+                <select
+                  :value="state.settings.checkin_check_interval_minutes"
+                  @change="
+                    (e) =>
+                      handleSaveSettings({
+                        checkin_check_interval_minutes: Number((e.target as HTMLSelectElement).value),
+                      })
+                  "
+                  class="rounded-lg border border-neutral-200 bg-neutral-50 px-2 py-1 text-[11px] font-medium text-neutral-700 focus:border-neutral-400 focus:outline-none"
+                >
+                  <option :value="30">30 分钟</option>
+                  <option :value="60">1 小时</option>
+                  <option :value="120">2 小时</option>
+                  <option :value="180">3 小时</option>
+                  <option :value="360">6 小时</option>
+                </select>
+              </div>
             </div>
 
             <div class="flex items-center justify-between gap-2 py-2.5">

@@ -117,6 +117,8 @@ impl StateStore {
             cached_profile: account.cached_profile.clone(),
             cached_activities: account.cached_activities.clone(),
             cached_history: account.cached_history.clone(),
+            cached_checkin_records: account.cached_checkin_records.clone(),
+            synced_checkin_months: account.synced_checkin_months.clone(),
         }
     }
 

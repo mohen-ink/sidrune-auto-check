@@ -1,6 +1,7 @@
 use crate::service::AppCore;
 use crate::storage::{beijing_now, beijing_today};
 use crate::updater::UpdateManager;
+use chrono::Timelike;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -22,7 +23,14 @@ pub fn spawn_scheduler(app: AppHandle, core: Arc<AppCore>, updater: Arc<UpdateMa
         // Quietly check GitHub Releases for app updates in background (non-blocking)
         let _ = updater.check_for_updates(&app, &core, true).await;
 
-        let mut last_hour_key = beijing_now().format("%Y-%m-%d %H").to_string();
+        let init_checkin_interval = core
+            .store
+            .read_state()
+            .await
+            .settings
+            .checkin_check_interval_minutes
+            .clamp(15, 720);
+        let mut last_checkin_slot = current_checkin_slot_key(init_checkin_interval);
         let mut last_lottery_run = Instant::now();
 
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
@@ -33,12 +41,13 @@ pub fn spawn_scheduler(app: AppHandle, core: Arc<AppCore>, updater: Arc<UpdateMa
 
             let state = core.store.read_state().await;
             let settings = state.settings;
-            let current_hour_key = beijing_now().format("%Y-%m-%d %H").to_string();
+            let checkin_interval = settings.checkin_check_interval_minutes.clamp(15, 720);
+            let slot_key = current_checkin_slot_key(checkin_interval);
 
-            if current_hour_key != last_hour_key {
-                last_hour_key = current_hour_key.clone();
+            if slot_key != last_checkin_slot {
+                last_checkin_slot = slot_key;
                 if settings.auto_checkin {
-                    run_hourly_checkin(&app, &core, &current_hour_key).await;
+                    run_scheduled_checkin(&app, &core).await;
                 }
             }
 
@@ -90,7 +99,14 @@ async fn run_startup_check(app: &AppHandle, core: &Arc<AppCore>) {
     core.emit_state_updated(app);
 }
 
-async fn run_hourly_checkin(app: &AppHandle, core: &Arc<AppCore>, hour_key: &str) {
+fn current_checkin_slot_key(interval_minutes: u32) -> String {
+    let now = beijing_now();
+    let total_mins = now.hour() * 60 + now.minute();
+    let slot = total_mins / interval_minutes.max(1);
+    format!("{}#{interval_minutes}#{slot}", now.format("%Y-%m-%d"))
+}
+
+async fn run_scheduled_checkin(app: &AppHandle, core: &Arc<AppCore>) {
     let state = core.store.read_state().await;
     let today = beijing_today();
 
@@ -101,9 +117,8 @@ async fn run_hourly_checkin(app: &AppHandle, core: &Arc<AppCore>, hour_key: &str
         if acc.last_checkin_date.as_deref() == Some(today.as_str()) {
             continue;
         }
-        let reason = format!("整点检查 {hour_key}:00");
         let _ = core
-            .run_checkin_for_account(app, &acc.id, true, &reason)
+            .run_checkin_for_account(app, &acc.id, true, "定时检查")
             .await;
     }
 }

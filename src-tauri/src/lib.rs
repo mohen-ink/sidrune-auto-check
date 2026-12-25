@@ -241,12 +241,28 @@ async fn manual_redeem_code(
 }
 
 #[tauri::command]
+async fn sync_checkin_month(
+    app: AppHandle,
+    core: State<'_, ManagedCore>,
+    account_id: String,
+    year: i32,
+    month: u32,
+    force: Option<bool>,
+) -> Result<TaskActionResult, String> {
+    core.0
+        .sync_checkin_month(&app, &account_id, year, month, force.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
 async fn update_settings(
     app: AppHandle,
     core: State<'_, ManagedCore>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let mut normalized = settings;
+    normalized.checkin_check_interval_minutes =
+        normalized.checkin_check_interval_minutes.clamp(15, 720);
     normalized.lottery_check_interval_minutes =
         normalized.lottery_check_interval_minutes.clamp(15, 720);
     core.0
@@ -414,6 +430,7 @@ pub fn run() {
             manual_register_lottery,
             manual_claim_lottery,
             manual_redeem_code,
+            sync_checkin_month,
             update_settings,
             set_autostart,
             enable_recommended_startup,

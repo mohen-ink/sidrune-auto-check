@@ -1,12 +1,12 @@
 use crate::api::SidruneClient;
-use crate::models::{Account, AppStateDto, RedeemResult, TaskActionResult};
+use crate::models::{Account, AppStateDto, DailyCheckinRecord, RedeemResult, TaskActionResult};
 use crate::notifier::notify_if_enabled;
 use crate::proxy::resolve_github_proxy;
 use crate::storage::{beijing_now, beijing_timestamp, beijing_today, StateStore};
 use crate::updater::normalize_v_prefix;
-use chrono::{Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Timelike, Utc};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_autostart::ManagerExt;
@@ -164,6 +164,8 @@ impl AppCore {
                         cached_profile: None,
                         cached_activities: vec![],
                         cached_history: vec![],
+                        cached_checkin_records: BTreeMap::new(),
+                        synced_checkin_months: vec![],
                         last_checkin_summary: None,
                     };
                     state.accounts.push(acc.clone());
@@ -365,13 +367,25 @@ impl AppCore {
 
         match self.api.checkin(&self.store, account_id).await {
             Ok(val) => {
-                let reward_hint = extract_checkin_reward(&val);
+                let (reward_amount, milestone_bonus, streak_day, reward_hint) =
+                    parse_checkin_reward(&val);
                 let _ = self
                     .store
                     .update_state(|state| {
                         if let Some(a) = state.accounts.iter_mut().find(|a| a.id == account_id) {
                             a.last_checkin_date = Some(today.clone());
                             a.last_checkin_summary = Some(reward_hint.clone());
+                            if reward_amount > 0.0 || milestone_bonus > 0.0 {
+                                a.cached_checkin_records.insert(
+                                    today.clone(),
+                                    DailyCheckinRecord {
+                                        date: today.clone(),
+                                        reward_amount,
+                                        milestone_bonus,
+                                        streak_day,
+                                    },
+                                );
+                            }
                         }
                     })
                     .await;
@@ -907,6 +921,155 @@ impl AppCore {
             detail: Some(serde_json::to_value(&redeemed).unwrap_or(Value::Null)),
         })
     }
+
+    /// Syncs a calendar month's check-in & milestone records into local cache.
+    /// Past months are served straight from cache unless `force` is true.
+    pub async fn sync_checkin_month(
+        &self,
+        app: &AppHandle,
+        account_id: &str,
+        year: i32,
+        month: u32,
+        force: bool,
+    ) -> Result<TaskActionResult, String> {
+        let account = self
+            .store
+            .get_account(account_id)
+            .await
+            .ok_or_else(|| "账号不存在".to_string())?;
+
+        if !(1..=12).contains(&month) {
+            return Err("无效月份".into());
+        }
+
+        let month_key = format!("{year:04}-{month:02}");
+        let today = beijing_today();
+        let current_month_key = &today[..7];
+        let already_synced = account.synced_checkin_months.contains(&month_key);
+
+        if !force && already_synced {
+            let is_past_month = month_key.as_str() < current_month_key;
+            let today_already_cached = !account
+                .last_checkin_date
+                .as_deref()
+                .map(|d| d == today)
+                .unwrap_or(false)
+                || account.cached_checkin_records.contains_key(&today);
+            if is_past_month || today_already_cached {
+                return Ok(TaskActionResult {
+                    ok: true,
+                    message: "已加载".into(),
+                    detail: None,
+                });
+            }
+        }
+
+        let start_date = format!("{year:04}-{month:02}-01");
+        let last_day = last_day_of_month(year, month);
+        let end_date = format!("{year:04}-{month:02}-{last_day:02}");
+
+        let mut all_items = Vec::new();
+        let mut page = 1_i64;
+        loop {
+            let res = self
+                .api
+                .list_welfare_records(
+                    &self.store,
+                    account_id,
+                    page,
+                    100,
+                    "checkin,checkin_milestone",
+                    Some(&start_date),
+                    Some(&end_date),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let total_pages = res.pagination.map(|p| p.pages).unwrap_or(1).max(1);
+            all_items.extend(res.items);
+            if page >= total_pages || page >= 5 {
+                break;
+            }
+            page += 1;
+        }
+
+        let mut month_map: BTreeMap<String, DailyCheckinRecord> = BTreeMap::new();
+        let beijing_offset = FixedOffset::east_opt(8 * 3600).expect("valid UTC+8");
+
+        for item in all_items {
+            let date_str = parse_beijing_date(&item.created_at, beijing_offset);
+            let Some(date) = date_str else { continue };
+            if !date.starts_with(&month_key) {
+                continue;
+            }
+            let entry = month_map
+                .entry(date.clone())
+                .or_insert_with(|| DailyCheckinRecord {
+                    date,
+                    reward_amount: 0.0,
+                    milestone_bonus: 0.0,
+                    streak_day: None,
+                });
+
+            if item.kind == "checkin_milestone" {
+                entry.milestone_bonus += item.amount;
+            } else {
+                entry.reward_amount += item.amount;
+                if let Some(ref meta_str) = item.meta {
+                    if let Ok(v) = serde_json::from_str::<Value>(meta_str) {
+                        if let Some(day) = v.get("streak_day").and_then(|d| d.as_i64()) {
+                            entry.streak_day = Some(day);
+                        }
+                    }
+                }
+            }
+        }
+
+        let count = month_map.len();
+        self.store
+            .update_state(|state| {
+                if let Some(a) = state.accounts.iter_mut().find(|a| a.id == account_id) {
+                    // Replace records for this month cleanly so edits/corrections stay accurate
+                    a.cached_checkin_records
+                        .retain(|k, _| !k.starts_with(&month_key));
+                    for (k, v) in month_map {
+                        a.cached_checkin_records.insert(k, v);
+                    }
+                    if !a.synced_checkin_months.contains(&month_key) {
+                        a.synced_checkin_months.push(month_key.clone());
+                    }
+                }
+            })
+            .await?;
+
+        self.emit_state_updated(app);
+        Ok(TaskActionResult {
+            ok: true,
+            message: format!("已更新 {month} 月记录（{count} 天）"),
+            detail: None,
+        })
+    }
+}
+
+fn last_day_of_month(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(28)
+}
+
+fn parse_beijing_date(created_at: &str, offset: FixedOffset) -> Option<String> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(created_at) {
+        return Some(dt.with_timezone(&offset).format("%Y-%m-%d").to_string());
+    }
+    if created_at.len() >= 10 && created_at.as_bytes()[4] == b'-' && created_at.as_bytes()[7] == b'-' {
+        return Some(created_at[..10].to_string());
+    }
+    None
 }
 
 fn format_redeem_summary(res: &RedeemResult) -> String {
@@ -939,22 +1102,33 @@ fn format_redeem_summary(res: &RedeemResult) -> String {
     }
 }
 
-fn extract_checkin_reward(val: &Value) -> String {
-    if let Some(amount) = val.get("amount").and_then(|v| v.as_f64()) {
-        if let Some(bonus) = val.get("bonus").and_then(|v| v.as_f64()).filter(|b| *b > 0.0) {
-            return format!("获得 ${amount:.2}（含连签礼包 +${bonus:.2}）");
-        }
-        return format!("获得福利余额 ${amount:.2}");
-    }
-    if let Some(reward) = val.get("reward").and_then(|v| v.as_f64()) {
-        return format!("获得福利余额 ${reward:.2}");
-    }
-    if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
-        if !msg.is_empty() {
-            return msg.to_string();
-        }
-    }
-    "已完成今日签到".to_string()
+fn parse_checkin_reward(val: &Value) -> (f64, f64, Option<i64>, String) {
+    let reward = val
+        .get("reward_amount")
+        .or_else(|| val.get("amount"))
+        .or_else(|| val.get("reward"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let bonus = val
+        .get("milestone_bonus")
+        .or_else(|| val.get("bonus"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let streak_day = val.get("streak_day").and_then(|v| v.as_i64());
+
+    let summary = if reward > 0.0 && bonus > 0.0 {
+        format!("+${reward:.2}（含连签礼包 +${bonus:.2}）")
+    } else if reward > 0.0 {
+        format!("+${reward:.2}")
+    } else if bonus > 0.0 {
+        format!("+${bonus:.2}")
+    } else if let Some(msg) = val.get("message").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) {
+        msg.to_string()
+    } else {
+        "已完成今日签到".to_string()
+    };
+
+    (reward, bonus, streak_day, summary)
 }
 
 pub fn compute_next_hour_string() -> String {
