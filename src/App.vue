@@ -1643,40 +1643,15 @@ onUnmounted(() => {
         <!-- 1. Automation -->
         <div class="rounded-xl border border-neutral-200/80 bg-white px-3.5 py-1">
           <div class="divide-y divide-neutral-100">
-            <div class="py-2.5">
-              <div class="flex items-center justify-between gap-2">
-                <div>
-                  <div class="text-xs font-medium text-neutral-900">每日自动签到</div>
-                  <div class="text-[11px] text-neutral-400">每天自动完成签到</div>
-                </div>
-                <ToggleSwitch
-                  :model-value="state.settings.auto_checkin"
-                  @update:model-value="(v) => handleSaveSettings({ auto_checkin: v })"
-                />
+            <div class="flex items-center justify-between gap-2 py-2.5">
+              <div>
+                <div class="text-xs font-medium text-neutral-900">每日自动签到</div>
+                <div class="text-[11px] text-neutral-400">每天自动完成签到</div>
               </div>
-
-              <div
-                v-if="state.settings.auto_checkin"
-                class="mt-2.5 ml-1 flex items-center justify-between gap-2 border-l-2 border-neutral-200 pl-3"
-              >
-                <div class="text-xs text-neutral-700">签到检查间隔</div>
-                <select
-                  :value="state.settings.checkin_check_interval_minutes"
-                  @change="
-                    (e) =>
-                      handleSaveSettings({
-                        checkin_check_interval_minutes: Number((e.target as HTMLSelectElement).value),
-                      })
-                  "
-                  class="rounded-lg border border-neutral-200 bg-neutral-50 px-2 py-1 text-[11px] font-medium text-neutral-700 focus:border-neutral-400 focus:outline-none"
-                >
-                  <option :value="30">30 分钟</option>
-                  <option :value="60">1 小时</option>
-                  <option :value="120">2 小时</option>
-                  <option :value="180">3 小时</option>
-                  <option :value="360">6 小时</option>
-                </select>
-              </div>
+              <ToggleSwitch
+                :model-value="state.settings.auto_checkin"
+                @update:model-value="(v) => handleSaveSettings({ auto_checkin: v })"
+              />
             </div>
 
             <div class="flex items-center justify-between gap-2 py-2.5">

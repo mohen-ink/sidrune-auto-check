@@ -106,7 +106,6 @@ export type ProxyMode = "auto" | "off" | "custom";
 
 export interface AppSettings {
   auto_checkin: boolean;
-  checkin_check_interval_minutes: number;
   auto_lottery_register: boolean;
   auto_lottery_claim: boolean;
   auto_lottery_redeem: boolean;
@@ -173,7 +172,6 @@ export interface AppStateDto {
   settings: AppSettings;
   logs: LogEntry[];
   beijing_today: string;
-  next_hourly_check_at: string;
   autostart_enabled: boolean;
   app_version: string;
   resolved_proxy: ResolvedProxyInfo;

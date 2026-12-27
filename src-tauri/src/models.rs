@@ -287,8 +287,6 @@ pub struct AccountView {
 pub struct AppSettings {
     #[serde(default = "default_true")]
     pub auto_checkin: bool,
-    #[serde(default = "default_checkin_interval")]
-    pub checkin_check_interval_minutes: u32,
     #[serde(default = "default_true")]
     pub auto_lottery_register: bool,
     #[serde(default = "default_true")]
@@ -324,10 +322,6 @@ fn default_lottery_interval() -> u32 {
     60
 }
 
-fn default_checkin_interval() -> u32 {
-    60
-}
-
 fn default_proxy_mode() -> String {
     "auto".to_string()
 }
@@ -336,7 +330,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             auto_checkin: true,
-            checkin_check_interval_minutes: 60,
             auto_lottery_register: true,
             auto_lottery_claim: true,
             auto_lottery_redeem: true,
@@ -411,7 +404,6 @@ pub struct AppStateDto {
     pub settings: AppSettings,
     pub logs: Vec<LogEntry>,
     pub beijing_today: String,
-    pub next_hourly_check_at: String,
     pub autostart_enabled: bool,
     pub app_version: String,
     pub resolved_proxy: ResolvedProxyInfo,

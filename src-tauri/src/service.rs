@@ -2,24 +2,38 @@ use crate::api::SidruneClient;
 use crate::models::{Account, AppStateDto, DailyCheckinRecord, RedeemResult, TaskActionResult};
 use crate::notifier::notify_if_enabled;
 use crate::proxy::resolve_github_proxy;
-use crate::storage::{beijing_now, beijing_timestamp, beijing_today, StateStore};
+use crate::storage::{beijing_timestamp, beijing_today, StateStore};
 use crate::updater::normalize_v_prefix;
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Utc};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_autostart::ManagerExt;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub struct AppCore {
     pub store: Arc<StateStore>,
     pub api: Arc<SidruneClient>,
+    /// Per-account lock to prevent concurrent manual and scheduled check-ins.
+    checkin_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl AppCore {
     pub fn new(store: Arc<StateStore>, api: Arc<SidruneClient>) -> Self {
-        Self { store, api }
+        Self {
+            store,
+            api,
+            checkin_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn checkin_lock(&self, account_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.checkin_locks.lock().await;
+        map.entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn emit_state_updated(&self, app: &AppHandle) {
@@ -51,7 +65,6 @@ impl AppCore {
             settings: state.settings,
             logs: state.logs,
             beijing_today: beijing_today(),
-            next_hourly_check_at: compute_next_hour_string(),
             autostart_enabled,
             app_version,
             resolved_proxy,
@@ -294,6 +307,9 @@ impl AppCore {
         respect_local_flag: bool,
         _reason: &str,
     ) -> Result<TaskActionResult, String> {
+        let lock = self.checkin_lock(account_id).await;
+        let _guard = lock.lock().await;
+
         let account = self
             .store
             .get_account(account_id)
@@ -310,14 +326,45 @@ impl AppCore {
         }
 
         let settings = self.store.read_state().await.settings;
-        let profile = self
-            .api
-            .get_welfare_profile(&self.store, account_id)
-            .await
-            .map_err(|e| {
-                let err_str = e.to_string();
-                err_str
-            })?;
+        let profile = match self.api.get_welfare_profile(&self.store, account_id).await {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = format!("签到检查失败: {err}");
+                if matches!(err, crate::api::ApiError::AuthExpired(_)) {
+                    let was_invalid = self
+                        .store
+                        .get_account(account_id)
+                        .await
+                        .map(|a| a.token_invalid)
+                        .unwrap_or(false);
+                    if !was_invalid {
+                        let _ = self
+                            .store
+                            .update_state(|s| {
+                                if let Some(a) = s.accounts.iter_mut().find(|a| a.id == account_id) {
+                                    a.token_invalid = true;
+                                }
+                            })
+                            .await;
+                        self.store
+                            .add_log("error", "checkin", Some(&account.username), &msg)
+                            .await;
+                    }
+                    notify_if_enabled(
+                        app,
+                        settings.desktop_notifications,
+                        "Sidrune 登录态已失效",
+                        &format!("账号 {} 需重新登录以恢复自动签到", account.username),
+                    );
+                } else {
+                    self.store
+                        .add_log("error", "checkin", Some(&account.username), &msg)
+                        .await;
+                }
+                self.emit_state_updated(app);
+                return Err(msg);
+            }
+        };
 
         if !profile.enabled {
             let msg = "福利中心当前未开启".to_string();
@@ -423,10 +470,15 @@ impl AppCore {
             }
             Err(err) => {
                 let msg = format!("每日签到失败: {err}");
-                self.store
-                    .add_log("error", "checkin", Some(&account.username), &msg)
-                    .await;
                 if matches!(err, crate::api::ApiError::AuthExpired(_)) {
+                    let _ = self
+                        .store
+                        .update_state(|s| {
+                            if let Some(a) = s.accounts.iter_mut().find(|a| a.id == account_id) {
+                                a.token_invalid = true;
+                            }
+                        })
+                        .await;
                     notify_if_enabled(
                         app,
                         settings.desktop_notifications,
@@ -434,6 +486,9 @@ impl AppCore {
                         &format!("账号 {} 需重新登录以恢复自动签到", account.username),
                     );
                 }
+                self.store
+                    .add_log("error", "checkin", Some(&account.username), &msg)
+                    .await;
                 self.emit_state_updated(app);
                 Err(msg)
             }
@@ -1129,14 +1184,4 @@ fn parse_checkin_reward(val: &Value) -> (f64, f64, Option<i64>, String) {
     };
 
     (reward, bonus, streak_day, summary)
-}
-
-pub fn compute_next_hour_string() -> String {
-    let now = beijing_now();
-    let next = (now + Duration::hours(1))
-        .with_minute(0)
-        .and_then(|t| t.with_second(0))
-        .and_then(|t| t.with_nanosecond(0))
-        .unwrap_or(now + Duration::hours(1));
-    next.format("%H:%M").to_string()
 }

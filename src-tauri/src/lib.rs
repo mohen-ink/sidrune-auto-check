@@ -261,8 +261,6 @@ async fn update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let mut normalized = settings;
-    normalized.checkin_check_interval_minutes =
-        normalized.checkin_check_interval_minutes.clamp(15, 720);
     normalized.lottery_check_interval_minutes =
         normalized.lottery_check_interval_minutes.clamp(15, 720);
     core.0
