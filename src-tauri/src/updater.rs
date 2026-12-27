@@ -15,7 +15,10 @@ const STALL_TIMEOUT_SECS: u64 = 20;
 pub struct UpdateManager {
     state: RwLock<UpdateProgressState>,
     pending_update: Mutex<Option<Update>>,
+    /// Serializes check and download/install operations so silent checks never clobber active installs.
+    op_lock: Mutex<()>,
     cancel_flag: Arc<AtomicBool>,
+    before_exit_called: Arc<AtomicBool>,
 }
 
 impl UpdateManager {
@@ -35,7 +38,9 @@ impl UpdateManager {
                 proxy_used: None,
             }),
             pending_update: Mutex::new(None),
+            op_lock: Mutex::new(()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            before_exit_called: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -67,6 +72,19 @@ impl UpdateManager {
         core: &Arc<AppCore>,
         silent: bool,
     ) -> UpdateProgressState {
+        let Ok(_op_guard) = self.op_lock.try_lock() else {
+            // Another check or download/install is already in progress; do not clobber it.
+            return self.snapshot().await;
+        };
+        self.check_for_updates_unlocked(app, core, silent).await
+    }
+
+    async fn check_for_updates_unlocked(
+        &self,
+        app: &AppHandle,
+        core: &Arc<AppCore>,
+        silent: bool,
+    ) -> UpdateProgressState {
         let settings = core.store.read_state().await.settings;
         let resolved: ResolvedProxyInfo = resolve_github_proxy(&settings);
 
@@ -90,7 +108,15 @@ impl UpdateManager {
         })
         .await;
 
-        let mut builder = app.updater_builder().timeout(Duration::from_secs(20));
+        let before_exit_flag = self.before_exit_called.clone();
+        let app_for_exit = app.clone();
+        let mut builder = app
+            .updater_builder()
+            .timeout(Duration::from_secs(20))
+            .on_before_exit(move || {
+                before_exit_flag.store(true, Ordering::SeqCst);
+                app_for_exit.cleanup_before_exit();
+            });
 
         if let Some(ref proxy_str) = resolved.effective_url {
             match Url::parse(proxy_str) {
@@ -211,6 +237,10 @@ impl UpdateManager {
         app: &AppHandle,
         core: &Arc<AppCore>,
     ) -> Result<(), String> {
+        let Ok(_op_guard) = self.op_lock.try_lock() else {
+            return Err("正在检查或安装更新，请稍候".into());
+        };
+
         let update = {
             let mut guard = self.pending_update.lock().await;
             guard.take()
@@ -220,7 +250,7 @@ impl UpdateManager {
             Some(u) => u,
             None => {
                 // Re-check once in case pending_update was cleared
-                let snap = self.check_for_updates(app, core, false).await;
+                let snap = self.check_for_updates_unlocked(app, core, false).await;
                 if snap.status != "available" {
                     return Err(snap.error.unwrap_or_else(|| "当前已是最新版本".into()));
                 }
@@ -383,11 +413,12 @@ impl UpdateManager {
         })
         .await;
 
-        // Record pre-update version so the relaunched app displays "已更新至 vx.y.z"
+        // Record pre-update and target version so the relaunched app verifies the exact upgrade
         let _ = core
             .store
             .update_state(|st| {
                 st.settings.just_updated_from = Some(current_ver.clone());
+                st.settings.just_updated_target = Some(target_ver.clone());
             })
             .await;
 
@@ -400,14 +431,31 @@ impl UpdateManager {
             )
             .await;
 
+        // Capture macOS .app bundle path before `update.install` replaces it on disk.
+        #[cfg(target_os = "macos")]
+        let macos_bundle_root = resolve_macos_bundle_root(app);
+
+        self.before_exit_called.store(false, Ordering::SeqCst);
+
         if let Err(e) = update.install(bytes) {
             let _ = core
                 .store
                 .update_state(|st| {
                     st.settings.just_updated_from = None;
+                    st.settings.just_updated_target = None;
                 })
                 .await;
             let msg = format!("安装更新失败：{e}");
+            core.store.add_log("error", "system", None, &msg).await;
+
+            // On Windows, tauri-plugin-updater runs `on_before_exit` (which hides windows,
+            // removes the tray, and releases the single-instance lock) before launching NSIS.
+            // If launching the installer then fails, relaunch the current binary so the app
+            // doesn't remain stuck as a headless zombie process.
+            if self.before_exit_called.load(Ordering::SeqCst) {
+                relaunch_current_binary_foreground(app);
+            }
+
             self.set_and_emit(app, |s| {
                 s.status = "error".into();
                 s.error = Some(msg.clone());
@@ -416,9 +464,72 @@ impl UpdateManager {
             return Err(msg);
         }
 
-        // Automatically relaunch into the newly installed version
+        // Automatically relaunch into the newly installed version in the foreground.
+        #[cfg(target_os = "macos")]
+        relaunch_after_update(app, macos_bundle_root);
+
+        #[cfg(not(target_os = "macos"))]
         app.restart();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_bundle_root(app: &AppHandle) -> Option<std::path::PathBuf> {
+    use std::ffi::OsStr;
+    use std::path::Component;
+    use tauri::Manager;
+
+    let bin_path = tauri::process::current_binary(&app.env()).ok()?;
+    let macos_dir = bin_path.parent()?;
+    if macos_dir.components().next_back() != Some(Component::Normal(OsStr::new("MacOS"))) {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.components().next_back() != Some(Component::Normal(OsStr::new("Contents"))) {
+        return None;
+    }
+    Some(contents_dir.parent()?.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn relaunch_after_update(app: &AppHandle, bundle_root: Option<std::path::PathBuf>) -> ! {
+    use std::process::{Command, Stdio};
+
+    if let Some(bundle_root) = bundle_root {
+        // Release the single-instance Unix socket before spawning the updated app
+        // so the new instance claims ownership instead of exiting immediately.
+        tauri_plugin_single_instance::destroy(app);
+
+        // Launch via LaunchServices without `-g` (bring to foreground) and without
+        // forwarding inherited `--autostart` args from a previous silent boot launch.
+        if let Ok(output) = Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(&bundle_root)
+            .stdin(Stdio::null())
+            .output()
+        {
+            if output.status.success() {
+                std::process::exit(0);
+            }
+        }
+    }
+
+    // Fallback (e.g. dev binary outside a .app bundle)
+    app.restart();
+}
+
+/// Relaunches the current executable directly without `--autostart` when
+/// `cleanup_before_exit()` has already torn down windows/tray/single-instance lock.
+fn relaunch_current_binary_foreground(app: &AppHandle) -> ! {
+    use std::process::Command;
+    use tauri::Manager;
+
+    if let Ok(bin_path) = tauri::process::current_binary(&app.env()) {
+        if Command::new(bin_path).spawn().is_ok() {
+            std::process::exit(0);
+        }
+    }
+    tauri::process::restart(&app.env());
 }
 
 pub fn normalize_v_prefix(ver: &str) -> String {

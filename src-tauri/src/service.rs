@@ -53,12 +53,18 @@ impl AppCore {
             .unwrap_or(false);
         let app_version = normalize_v_prefix(&app.package_info().version.to_string());
         let resolved_proxy = resolve_github_proxy(&state.settings);
-        let just_updated_banner = state
-            .settings
-            .just_updated_from
-            .as_ref()
-            .filter(|prev| prev.as_str() != app_version.as_str())
-            .map(|_| format!("已更新至 {app_version}"));
+        let just_updated_banner = match (
+            state.settings.just_updated_from.as_deref(),
+            state.settings.just_updated_target.as_deref(),
+        ) {
+            (_, Some(target)) if target == app_version.as_str() => {
+                Some(format!("已更新至 {app_version}"))
+            }
+            (Some(prev), None) if prev != app_version.as_str() => {
+                Some(format!("已更新至 {app_version}"))
+            }
+            _ => None,
+        };
 
         AppStateDto {
             accounts,
@@ -219,6 +225,7 @@ impl AppCore {
             .get_me(&self.store, account_id)
             .await
             .map_err(|e| e.to_string())?;
+        let profile_date = beijing_today();
         let profile = self
             .api
             .get_welfare_profile(&self.store, account_id)
@@ -252,8 +259,14 @@ impl AppCore {
             }
         }
 
-        let today = beijing_today();
         let synced_at = beijing_timestamp();
+        let resolved_checkin_date = if !profile.last_checkin_date.trim().is_empty() {
+            Some(profile.last_checkin_date.trim().to_string())
+        } else if profile.checked_in_today {
+            Some(profile_date.clone())
+        } else {
+            None
+        };
 
         self.store
             .update_state(|state| {
@@ -264,17 +277,24 @@ impl AppCore {
                     if !me.email.is_empty() {
                         a.email = me.email.clone();
                     }
-                    if profile.checked_in_today {
-                        a.last_checkin_date = Some(today.clone());
-                    } else if !profile.last_checkin_date.is_empty() {
-                        a.last_checkin_date = Some(profile.last_checkin_date.clone());
+                    let profile_is_stale = match (&resolved_checkin_date, a.last_checkin_date.as_deref()) {
+                        (Some(date), Some(existing)) => date.as_str() < existing,
+                        (None, Some(_)) if !profile.checked_in_today => {
+                            // A concurrent check-in may have already succeeded today while this sync was in flight.
+                            a.last_checkin_date.as_deref() == Some(profile_date.as_str())
+                        }
+                        _ => false,
+                    };
+                    if !profile_is_stale {
+                        if let Some(ref date) = resolved_checkin_date {
+                            a.last_checkin_date = Some(date.clone());
+                        }
+                        a.cached_profile = Some(profile.clone());
                     }
                     a.cached_user = Some(me.clone());
-                    a.cached_profile = Some(profile.clone());
                     a.cached_activities = activities.clone();
                     a.cached_history = history.clone();
                     a.last_synced_at = Some(synced_at);
-                    a.token_invalid = false;
                 }
             })
             .await?;
@@ -310,52 +330,51 @@ impl AppCore {
         let lock = self.checkin_lock(account_id).await;
         let _guard = lock.lock().await;
 
-        let account = self
-            .store
-            .get_account(account_id)
-            .await
+        let state_snapshot = self.store.read_state().await;
+        let settings = state_snapshot.settings;
+        let account = state_snapshot
+            .accounts
+            .into_iter()
+            .find(|a| a.id == account_id)
             .ok_or_else(|| "账号不存在".to_string())?;
 
-        let today = beijing_today();
-        if respect_local_flag && account.last_checkin_date.as_deref() == Some(today.as_str()) {
-            return Ok(TaskActionResult {
-                ok: true,
-                message: "今日已签到".into(),
-                detail: None,
-            });
+        let profile_date = beijing_today();
+        if respect_local_flag {
+            if !settings.auto_checkin || !account.enabled || account.token_invalid {
+                return Ok(TaskActionResult {
+                    ok: true,
+                    message: "已跳过自动签到".into(),
+                    detail: None,
+                });
+            }
+            if account.last_checkin_date.as_deref() == Some(profile_date.as_str()) {
+                return Ok(TaskActionResult {
+                    ok: true,
+                    message: "今日已签到".into(),
+                    detail: None,
+                });
+            }
         }
 
-        let settings = self.store.read_state().await.settings;
         let profile = match self.api.get_welfare_profile(&self.store, account_id).await {
             Ok(p) => p,
             Err(err) => {
                 let msg = format!("签到检查失败: {err}");
                 if matches!(err, crate::api::ApiError::AuthExpired(_)) {
-                    let was_invalid = self
+                    let is_invalid = self
                         .store
                         .get_account(account_id)
                         .await
                         .map(|a| a.token_invalid)
                         .unwrap_or(false);
-                    if !was_invalid {
-                        let _ = self
-                            .store
-                            .update_state(|s| {
-                                if let Some(a) = s.accounts.iter_mut().find(|a| a.id == account_id) {
-                                    a.token_invalid = true;
-                                }
-                            })
-                            .await;
-                        self.store
-                            .add_log("error", "checkin", Some(&account.username), &msg)
-                            .await;
+                    if is_invalid {
+                        notify_if_enabled(
+                            app,
+                            settings.desktop_notifications,
+                            "Sidrune 登录态已失效",
+                            &format!("账号 {} 需重新登录以恢复自动签到", account.username),
+                        );
                     }
-                    notify_if_enabled(
-                        app,
-                        settings.desktop_notifications,
-                        "Sidrune 登录态已失效",
-                        &format!("账号 {} 需重新登录以恢复自动签到", account.username),
-                    );
                 } else {
                     self.store
                         .add_log("error", "checkin", Some(&account.username), &msg)
@@ -380,11 +399,16 @@ impl AppCore {
         }
 
         if profile.checked_in_today {
+            let resolved_date = if !profile.last_checkin_date.trim().is_empty() {
+                profile.last_checkin_date.trim().to_string()
+            } else {
+                profile_date
+            };
             let _ = self
                 .store
                 .update_state(|state| {
                     if let Some(a) = state.accounts.iter_mut().find(|a| a.id == account_id) {
-                        a.last_checkin_date = Some(today.clone());
+                        a.last_checkin_date = Some(resolved_date.clone());
                         a.cached_profile = Some(profile.clone());
                         a.last_synced_at = Some(beijing_timestamp());
                     }
@@ -412,6 +436,30 @@ impl AppCore {
             });
         }
 
+        let checkin_date = beijing_today();
+        if respect_local_flag {
+            // Re-verify live settings/account state right before POST /welfare/checkin in case
+            // the user toggled auto-checkin or disabled the account while profile was loading.
+            let latest = self.store.read_state().await;
+            let still_allowed = latest.settings.auto_checkin
+                && latest
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == account_id)
+                    .map(|a| {
+                        a.enabled
+                            && !a.token_invalid
+                            && a.last_checkin_date.as_deref() != Some(checkin_date.as_str())
+                    })
+                    .unwrap_or(false);
+            if !still_allowed {
+                return Ok(TaskActionResult {
+                    ok: true,
+                    message: "已跳过自动签到".into(),
+                    detail: None,
+                });
+            }
+        }
         match self.api.checkin(&self.store, account_id).await {
             Ok(val) => {
                 let (reward_amount, milestone_bonus, streak_day, reward_hint) =
@@ -420,13 +468,13 @@ impl AppCore {
                     .store
                     .update_state(|state| {
                         if let Some(a) = state.accounts.iter_mut().find(|a| a.id == account_id) {
-                            a.last_checkin_date = Some(today.clone());
+                            a.last_checkin_date = Some(checkin_date.clone());
                             a.last_checkin_summary = Some(reward_hint.clone());
                             if reward_amount > 0.0 || milestone_bonus > 0.0 {
                                 a.cached_checkin_records.insert(
-                                    today.clone(),
+                                    checkin_date.clone(),
                                     DailyCheckinRecord {
-                                        date: today.clone(),
+                                        date: checkin_date.clone(),
                                         reward_amount,
                                         milestone_bonus,
                                         streak_day,
@@ -437,12 +485,16 @@ impl AppCore {
                     })
                     .await;
 
-                // Refresh profile to get updated balance & streak.
+                // Refresh profile to get updated balance, streak, and authoritative check-in date.
                 if let Ok(updated_profile) = self.api.get_welfare_profile(&self.store, account_id).await {
                     let _ = self
                         .store
                         .update_state(|state| {
                             if let Some(a) = state.accounts.iter_mut().find(|a| a.id == account_id) {
+                                if !updated_profile.last_checkin_date.trim().is_empty() {
+                                    a.last_checkin_date =
+                                        Some(updated_profile.last_checkin_date.trim().to_string());
+                                }
                                 a.cached_profile = Some(updated_profile);
                                 a.last_synced_at = Some(beijing_timestamp());
                             }
@@ -471,24 +523,28 @@ impl AppCore {
             Err(err) => {
                 let msg = format!("每日签到失败: {err}");
                 if matches!(err, crate::api::ApiError::AuthExpired(_)) {
-                    let _ = self
+                    let is_invalid = self
                         .store
-                        .update_state(|s| {
-                            if let Some(a) = s.accounts.iter_mut().find(|a| a.id == account_id) {
-                                a.token_invalid = true;
-                            }
-                        })
+                        .get_account(account_id)
+                        .await
+                        .map(|a| a.token_invalid)
+                        .unwrap_or(false);
+                    if is_invalid {
+                        notify_if_enabled(
+                            app,
+                            settings.desktop_notifications,
+                            "Sidrune 登录态已失效",
+                            &format!("账号 {} 需重新登录以恢复自动签到", account.username),
+                        );
+                        self.store
+                            .add_log("error", "checkin", Some(&account.username), &msg)
+                            .await;
+                    }
+                } else {
+                    self.store
+                        .add_log("error", "checkin", Some(&account.username), &msg)
                         .await;
-                    notify_if_enabled(
-                        app,
-                        settings.desktop_notifications,
-                        "Sidrune 登录态已失效",
-                        &format!("账号 {} 需重新登录以恢复自动签到", account.username),
-                    );
                 }
-                self.store
-                    .add_log("error", "checkin", Some(&account.username), &msg)
-                    .await;
                 self.emit_state_updated(app);
                 Err(msg)
             }

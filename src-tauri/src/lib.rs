@@ -39,6 +39,7 @@ async fn consume_just_updated_banner(
         .store
         .update_state(|state| {
             state.settings.just_updated_from = None;
+            state.settings.just_updated_target = None;
         })
         .await?;
     core.0.emit_state_updated(&app);
@@ -263,14 +264,19 @@ async fn update_settings(
     let mut normalized = settings;
     normalized.lottery_check_interval_minutes =
         normalized.lottery_check_interval_minutes.clamp(15, 720);
-    core.0
+    let saved = core
+        .0
         .store
         .update_state(|state| {
-            state.settings = normalized.clone();
+            // Keep backend-owned update markers intact so frontend snapshots never clobber them.
+            normalized.just_updated_from = state.settings.just_updated_from.clone();
+            normalized.just_updated_target = state.settings.just_updated_target.clone();
+            state.settings = normalized;
+            state.settings.clone()
         })
         .await?;
     core.0.emit_state_updated(&app);
-    Ok(normalized)
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -372,14 +378,37 @@ pub fn run() {
 
             tray::setup_tray(app.handle(), core.clone())?;
 
-            // Silent start only applies when launched via OS autostart (`--autostart` / `--silent`).
-            // Manual launches always open the main window normally.
-            let launched_by_autostart = std::env::args().any(|a| a == "--autostart" || a == "--silent");
-            let silent_on_autostart = tauri::async_runtime::block_on(async {
-                store.read_state().await.settings.silent_start
+            // Silent start only applies when launched via OS autostart (`--autostart` / `--silent`),
+            // and never immediately after an in-app auto-update relaunch.
+            let launched_by_autostart =
+                std::env::args().any(|a| a == "--autostart" || a == "--silent");
+            let app_version = updater::normalize_v_prefix(&app.package_info().version.to_string());
+            let (silent_on_autostart, just_updated) = tauri::async_runtime::block_on(async {
+                let state = store.read_state().await;
+                let silent = state.settings.silent_start;
+                let has_marker = state.settings.just_updated_from.is_some()
+                    || state.settings.just_updated_target.is_some();
+                let matched = match (
+                    state.settings.just_updated_from.as_deref(),
+                    state.settings.just_updated_target.as_deref(),
+                ) {
+                    (_, Some(target)) => target == app_version.as_str(),
+                    (Some(prev), None) => prev != app_version.as_str(),
+                    (None, None) => false,
+                };
+                if has_marker && !matched {
+                    // Previous update did not land on the expected version; clear stale markers.
+                    let _ = store
+                        .update_state(|st| {
+                            st.settings.just_updated_from = None;
+                            st.settings.just_updated_target = None;
+                        })
+                        .await;
+                }
+                (silent, matched)
             });
 
-            if launched_by_autostart && silent_on_autostart {
+            if launched_by_autostart && silent_on_autostart && !just_updated {
                 tray::hide_main_window(app.handle());
             } else {
                 tray::show_main_window(app.handle());

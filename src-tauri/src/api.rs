@@ -78,7 +78,7 @@ impl SidruneClient {
         }
 
         let parsed: ApiResponse<RefreshTokenData> = serde_json::from_str(&text)
-            .map_err(|e| ApiError::Decode(format!("{e}: {text}")))?;
+            .map_err(|e| ApiError::Decode(format!("刷新凭证响应解析失败: {e}")))?;
 
         if parsed.code != 0 {
             if parsed.code == 401 || parsed.message.to_lowercase().contains("token") || parsed.message.to_lowercase().contains("expired") {
@@ -132,53 +132,92 @@ impl SidruneClient {
             return Ok(account.access_token);
         }
 
-        if account.refresh_token.trim().is_empty() {
-            let _ = store
+        let attempted_access = account.access_token.clone();
+        let attempted_refresh = account.refresh_token.clone();
+
+        if attempted_refresh.trim().is_empty() {
+            let marked_username = store
                 .update_state(|s| {
                     if let Some(a) = s.accounts.iter_mut().find(|a| a.id == account_id) {
-                        a.token_invalid = true;
+                        if a.refresh_token == attempted_refresh
+                            && a.access_token == attempted_access
+                            && !a.token_invalid
+                        {
+                            a.token_invalid = true;
+                            return Some(a.username.clone());
+                        }
                     }
+                    None
                 })
-                .await;
+                .await
+                .ok()
+                .flatten();
+            if let Some(username) = marked_username {
+                store
+                    .add_log(
+                        "error",
+                        "auth",
+                        Some(&username),
+                        "登录状态已过期，请重新登录",
+                    )
+                    .await;
+            }
             return Err(ApiError::AuthExpired("缺少 refresh_token".into()));
         }
 
-        match self.exchange_refresh_token(&account.refresh_token).await {
+        match self.exchange_refresh_token(&attempted_refresh).await {
             Ok(refreshed) => {
                 let new_expires_at = Utc::now().timestamp_millis() + refreshed.expires_in * 1000;
-                let new_access = refreshed.access_token.clone();
-                let _ = store
+                let fallback_access = refreshed.access_token.clone();
+                let effective_access = store
                     .update_state(|s| {
                         if let Some(a) = s.accounts.iter_mut().find(|a| a.id == account_id) {
-                            a.access_token = refreshed.access_token;
-                            if !refreshed.refresh_token.trim().is_empty() {
-                                a.refresh_token = refreshed.refresh_token;
+                            // Only apply refresh if credentials weren't concurrently replaced by a fresh login.
+                            if a.refresh_token == attempted_refresh
+                                && a.access_token == attempted_access
+                            {
+                                a.access_token = refreshed.access_token;
+                                if !refreshed.refresh_token.trim().is_empty() {
+                                    a.refresh_token = refreshed.refresh_token;
+                                }
+                                a.token_expires_at = new_expires_at;
+                                a.token_invalid = false;
                             }
-                            a.token_expires_at = new_expires_at;
-                            a.token_invalid = false;
+                            return a.access_token.clone();
                         }
+                        fallback_access.clone()
                     })
-                    .await;
+                    .await
+                    .unwrap_or(fallback_access);
                 // Keep routine silent renewal quiet in user logs unless it fails.
-                Ok(new_access)
+                Ok(effective_access)
             }
             Err(err) => {
                 if matches!(err, ApiError::AuthExpired(_)) {
-                    let _ = store
+                    let marked_invalid = store
                         .update_state(|s| {
                             if let Some(a) = s.accounts.iter_mut().find(|a| a.id == account_id) {
-                                a.token_invalid = true;
+                                if a.refresh_token == attempted_refresh
+                                    && a.access_token == attempted_access
+                                {
+                                    a.token_invalid = true;
+                                    return true;
+                                }
                             }
+                            false
                         })
-                        .await;
-                    store
-                        .add_log(
-                            "error",
-                            "auth",
-                            Some(&account.username),
-                            "登录状态已过期，请重新登录",
-                        )
-                        .await;
+                        .await
+                        .unwrap_or(false);
+                    if marked_invalid {
+                        store
+                            .add_log(
+                                "error",
+                                "auth",
+                                Some(&account.username),
+                                "登录状态已过期，请重新登录",
+                            )
+                            .await;
+                    }
                 }
                 Err(err)
             }
@@ -218,7 +257,34 @@ impl SidruneClient {
                 access_token = self.ensure_fresh_token(store, account_id, true).await?;
                 continue;
             }
-            return parse_api_response(resp).await;
+            let parsed = parse_api_response(resp).await;
+            if matches!(parsed, Err(ApiError::AuthExpired(_))) {
+                let failed_access = access_token;
+                let marked_username = store
+                    .update_state(|s| {
+                        if let Some(a) = s.accounts.iter_mut().find(|a| a.id == account_id) {
+                            if a.access_token == failed_access && !a.token_invalid {
+                                a.token_invalid = true;
+                                return Some(a.username.clone());
+                            }
+                        }
+                        None
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(username) = marked_username {
+                    store
+                        .add_log(
+                            "error",
+                            "auth",
+                            Some(&username),
+                            "登录状态已过期，请重新登录",
+                        )
+                        .await;
+                }
+            }
+            return parsed;
         }
 
         Err(ApiError::AuthExpired("Token 刷新后仍返回 401".into()))

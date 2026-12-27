@@ -312,6 +312,9 @@ pub struct AppSettings {
     /// Stored right before an auto-update relaunch so the new version shows a confirmation toast.
     #[serde(default)]
     pub just_updated_from: Option<String>,
+    /// Target version expected after an auto-update relaunch (prevents false positives on failed/manual installs).
+    #[serde(default)]
+    pub just_updated_target: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -341,6 +344,7 @@ impl Default for AppSettings {
             github_proxy_mode: default_proxy_mode(),
             github_custom_proxy: String::new(),
             just_updated_from: None,
+            just_updated_target: None,
         }
     }
 }

@@ -117,6 +117,7 @@ export interface AppSettings {
   github_proxy_mode: ProxyMode;
   github_custom_proxy: string;
   just_updated_from: string | null;
+  just_updated_target?: string | null;
 }
 
 export interface ResolvedProxyInfo {

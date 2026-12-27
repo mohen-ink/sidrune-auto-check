@@ -325,7 +325,7 @@ const streakProgress = computed(() => {
 const isCheckedInToday = computed(() => {
   const acc = currentAccount.value;
   if (!acc) return false;
-  return acc.checked_in_today_local || Boolean(acc.cached_profile?.checked_in_today);
+  return acc.checked_in_today_local;
 });
 
 const todayCheckinRewardText = computed(() => {
